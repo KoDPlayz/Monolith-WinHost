@@ -10,7 +10,7 @@
     <SelfContained>false</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
     <ApplicationIcon>app.ico</ApplicationIcon>
-    <Version>1.1.5</Version>
+    <Version>1.1.6</Version>
     <Product>Black Beacon PC Host Launcher</Product>
     <Company>Monolith-WinHost</Company>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
