@@ -27,12 +27,121 @@ namespace HostBootstrap
         }
     }
 
+    public class BBAdvGfxShadowLock : MonoBehaviour
+    {
+        public static int TargetSize = 0; // 0=Off (untouched), 1024=Medium, 2048=High
+        private Camera _cam;
+        private int _reupgradeLogCount = 0;
+
+        private void Awake()
+        {
+            _cam = GetComponent<Camera>();
+        }
+
+        private void OnPreRender()
+        {
+            int target = TargetSize;
+            if (target <= 0) return;
+            if (_cam == null) _cam = GetComponent<Camera>();
+            if (_cam == null) return;
+            var shRt = _cam.targetTexture;
+            if (shRt == null || shRt.name != "shadow") return;
+            if (shRt.width == target && shRt.height == target) return;
+
+            int oldW = shRt.width;
+            int oldH = shRt.height;
+            var shFmt = shRt.format;
+            int shDepth = shRt.depth;
+            var shFilter = shRt.filterMode;
+            var shWrap = shRt.wrapMode;
+            var shAA = shRt.antiAliasing;
+            try
+            {
+                shRt.Release();
+                shRt.width = target;
+                shRt.height = target;
+                shRt.format = shFmt;
+                shRt.depth = shDepth;
+                shRt.filterMode = shFilter;
+                shRt.wrapMode = shWrap;
+                shRt.antiAliasing = shAA;
+                shRt.Create();
+                _cam.targetTexture = shRt;
+                if (_reupgradeLogCount < 3)
+                {
+                    _reupgradeLogCount++;
+                    Debug.Log($"[BBHost-Gfx] ShadowCamera OnPreRender resized 'shadow': {oldW}x{oldH} -> {shRt.width}x{shRt.height} [{_reupgradeLogCount}/3]");
+                }
+            }
+            catch (Exception ex)
+            {
+                if (_reupgradeLogCount < 3)
+                {
+                    _reupgradeLogCount++;
+                    Debug.LogWarning($"[BBHost-Gfx] ShadowCamera OnPreRender resize failed: {ex.Message} [{_reupgradeLogCount}/3]");
+                }
+            }
+        }
+    }
+
     public class BBHostBehaviour : MonoBehaviour
     {
         public static BBHostBehaviour Instance { get; private set; }
         private static Texture2D s_borderlessCursorTex = null;
         private bool _debugEnabled = false;
         private bool _debugOverlayVisible = false;
+        // PC Graphics Enhancements (PlayerPrefs BBGfx_*, all default Off=0)
+        private int _gfxNativeRes = 0;       // 0=Off, 1=On
+        private int _gfxShadowRes = 0;       // 0=Off, 1=Medium(1024), 2=High(2048)
+        private int _gfxQualityBoost = 0;    // 0=Off, 1=Medium, 2=High
+        private int _gfxWaterReflLevel = 0;  // 0=Off, 1=Low, 2=Medium, 3=High
+        private bool _gfxOrigQualityCaptured = false;
+        private AnisotropicFiltering _origAniso;
+        private int _origMasterTexLimit;
+        private float _origLodBias;
+        private int _origPixelLights;
+        private ShadowResolution _origShadowRes;
+        private int _origShadowCascades;
+        private ShadowProjection _origShadowProj;
+        private string _lastAdvGfxDiagKey = "";
+        private float _advGfxPollTimer = 0f;
+        private sealed class RtOrigState
+        {
+            public int Width;
+            public int Height;
+            public RenderTextureFormat Format;
+            public int Depth;
+            public int AA;
+            public FilterMode Filter;
+            public TextureWrapMode Wrap;
+        }
+        private readonly Dictionary<int, RtOrigState> _origSceneRTStates = new Dictionary<int, RtOrigState>();
+        private readonly Dictionary<int, RtOrigState> _origShadowRTStates = new Dictionary<int, RtOrigState>();
+        private sealed class WaterReflGroup
+        {
+            public string SceneName;
+            public float PlaneY;
+            public float LeaderArea;
+            public Renderer Leader;
+            public MonoBehaviour LeaderComponent;
+            public readonly List<Renderer> Members = new List<Renderer>();
+            public Texture LastSharedTex = null;
+            public float OrigStrength = -1f;
+            public bool Configured = false;
+        }
+        private readonly List<WaterReflGroup> _advGfxWaterReflGroups = new List<WaterReflGroup>();
+        private readonly HashSet<int> _advGfxWaterReflMemberIds = new HashSet<int>();
+        private readonly Plane[] _advGfxFrustumPlanes = new Plane[6];
+        private float _advGfxWaterReflVerifyTimer = -1f;
+        private int _advGfxLastActiveGroupCount = -1;
+        private readonly HashSet<string> _advGfxLoggedOtherWaterScenes = new HashSet<string>();
+        private readonly HashSet<string> _advGfxLoggedLayerMaskScenes = new HashSet<string>();
+        private readonly Dictionary<string, int> _advGfxSceneReflectMasks = new Dictionary<string, int>();
+        private Type _advGfxSprType = null;
+        private bool _advGfxSprTypeLookedUp = false;
+        private FieldInfo _advGfxSprRtFi = null;
+        private FieldInfo _advGfxSprRtBlurFi = null;
+        private bool _advGfxSprFieldsLookedUp = false;
         private float _fpsAccum = 0f;
         private int _fpsFrames = 0;
         private float _fpsValue = 0f;
@@ -183,6 +292,11 @@ namespace HostBootstrap
                 _debugOverlayVisible = true;
                 Debug.Log("[BBHost-Debug] Debug overlay enabled via -bb-debug (F3 to toggle)");
             }
+            CaptureOriginalQualitySettings();
+            LoadPcGraphicsPrefs();
+            ApplyPcGraphicsQualityOverrides();
+            ApplyFirstInstallDefaults();
+            UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnAdvGfxSceneLoaded;
 
             // Satisfy ImportGate / GameConfigs.GetImportFolder() on Windows
             string importDir = Path.Combine(Application.persistentDataPath, "import_folder");
@@ -1180,6 +1294,126 @@ local function _bb_inject_display_mode_setting(ui_obj)
   CS.UnityEngine.Debug.Log('[BBHost-Display] Injected Display Mode + PC Resolution selector into Graphic settings')
 end
 
+local _bb_syncing_pc_gfx = false
+local function _bb_sync_pc_gfx_ui(ui_obj)
+  if not ui_obj or not ui_obj._bb_pc_gfx_rows then return end
+  _bb_syncing_pc_gfx = true
+  for _, row in ipairs(ui_obj._bb_pc_gfx_rows) do
+    local cur = CS.UnityEngine.PlayerPrefs.GetInt(row.key, 0)
+    for _, opt in ipairs(row.opts) do
+      _G._bb_set_radio_visual(opt.tog, opt.val == cur)
+    end
+  end
+  _bb_syncing_pc_gfx = false
+end
+
+local function _bb_inject_pc_gfx_settings(ui_obj)
+  if not ui_obj or not ui_obj.v_uiobjects then return end
+  if ui_obj._bb_pc_gfx_header_go then
+    _bb_sync_pc_gfx_ui(ui_obj)
+    return
+  end
+  local sqRow = ui_obj.v_uiobjects.ShadowQuality
+  if not sqRow then return end
+  local content = sqRow.transform.parent
+  if not content then return end
+  local existing = content:Find('BB_PCGfxHeader_')
+  if existing then
+    ui_obj._bb_pc_gfx_header_go = existing.gameObject
+    _bb_sync_pc_gfx_ui(ui_obj)
+    return
+  end
+
+  local hdr = CS.UnityEngine.Object.Instantiate(sqRow, content)
+  hdr.name = 'BB_PCGfxHeader_'
+  hdr:SetActive(true)
+  hdr.transform:SetAsLastSibling()
+  local hTitle = hdr.transform:Find('Title')
+  if hTitle then
+    local tComp = hTitle:GetComponentInChildren(typeof(CS.TMPro.TMP_Text), true) or hTitle:GetComponentInChildren(typeof(CS.UnityEngine.UI.Text), true)
+    if tComp then
+      tComp.text = 'PC Graphics Enhancements'
+      pcall(function() tComp.color = CS.UnityEngine.Color(0.88, 0.76, 0.50, 1.0) end)
+    end
+  end
+  local hLayout = hdr.transform:Find('ShadowLayout')
+  if hLayout then hLayout.gameObject:SetActive(false) end
+  local hLe = hdr:GetComponent(typeof(CS.UnityEngine.UI.LayoutElement))
+  if not hLe then hLe = hdr:AddComponent(typeof(CS.UnityEngine.UI.LayoutElement)) end
+  hLe.preferredHeight = 46
+  ui_obj._bb_pc_gfx_header_go = hdr
+
+  local specs = {
+    { goName = 'BB_PCGfx_NativeRes_',    title = 'Native Scene Resolution', key = 'BBGfx_NativeRes',    items = { {'Off',0}, {'On',1} } },
+    { goName = 'BB_PCGfx_ShadowRes_',    title = 'Shadow Resolution',       key = 'BBGfx_ShadowRes',    items = { {'Off',0}, {'Medium',1}, {'High',2} } },
+    { goName = 'BB_PCGfx_QualityBoost_', title = 'Scene Quality Boost',     key = 'BBGfx_QualityBoost', items = { {'Off',0}, {'Medium',1}, {'High',2} } },
+    { goName = 'BB_PCGfx_WaterRefl_',    title = 'Water Reflections',       key = 'BBGfx_WaterRefl',    items = { {'Off',0}, {'Low',1}, {'Medium',2}, {'High',3} } },
+  }
+
+  ui_obj._bb_pc_gfx_rows = {}
+  for _, sp in ipairs(specs) do
+    local rClone = CS.UnityEngine.Object.Instantiate(sqRow, content)
+    rClone.name = sp.goName
+    rClone:SetActive(true)
+    rClone.transform:SetAsLastSibling()
+    local rTitle = rClone.transform:Find('Title')
+    if rTitle then
+      local tComp = rTitle:GetComponentInChildren(typeof(CS.TMPro.TMP_Text), true) or rTitle:GetComponentInChildren(typeof(CS.UnityEngine.UI.Text), true)
+      if tComp then tComp.text = sp.title end
+    end
+    local opts = {}
+    local sLayout = rClone.transform:Find('ShadowLayout')
+    if sLayout then
+      local tmpl = (sLayout:Find('ShadowLow_') or sLayout:GetChild(0)).gameObject
+      while sLayout.childCount < #sp.items do
+        CS.UnityEngine.Object.Instantiate(tmpl, sLayout)
+      end
+      for i = 0, sLayout.childCount - 1 do
+        sLayout:GetChild(i).gameObject:SetActive(false)
+      end
+      for idx, item in ipairs(sp.items) do
+        local labelText, optVal = item[1], item[2]
+        local optTr = sLayout:GetChild(idx - 1)
+        local optGo = optTr.gameObject
+        optGo.name = sp.goName .. labelText
+        optGo:SetActive(true)
+        local lbl = optTr:Find('Label')
+        if lbl then _bb_set_txt(lbl, labelText) end
+        local tog = optGo:GetComponent(typeof(CS.UnityEngine.UI.Toggle))
+        if tog then
+          tog.group = nil
+          tog.interactable = true
+          tog.onValueChanged = CS.UnityEngine.UI.Toggle.ToggleEvent()
+        end
+        local oldEt = optGo:GetComponents(typeof(CS.UnityEngine.EventSystems.EventTrigger))
+        if oldEt then
+          for j = 0, oldEt.Length - 1 do CS.UnityEngine.Object.Destroy(oldEt[j]) end
+        end
+        local et = optGo:AddComponent(typeof(CS.UnityEngine.EventSystems.EventTrigger))
+        local entry = CS.UnityEngine.EventSystems.EventTrigger.Entry()
+        entry.eventID = CS.UnityEngine.EventSystems.EventTriggerType.PointerClick
+        entry.callback:AddListener(function(ev)
+          if _bb_syncing_pc_gfx then return end
+          CS.UnityEngine.PlayerPrefs.SetInt(sp.key, optVal)
+          CS.UnityEngine.PlayerPrefs.Save()
+          if CS.HostBootstrap and CS.HostBootstrap.BBHostBehaviour and CS.HostBootstrap.BBHostBehaviour.Instance then
+            CS.HostBootstrap.BBHostBehaviour.Instance:ApplyPcGraphicsSettings()
+          end
+          _bb_sync_pc_gfx_ui(ui_obj)
+        end)
+        et.triggers:Add(entry)
+        table.insert(opts, { val = optVal, tog = tog })
+      end
+    end
+    table.insert(ui_obj._bb_pc_gfx_rows, { key = sp.key, opts = opts })
+  end
+
+  _bb_sync_pc_gfx_ui(ui_obj)
+  local cRt = content:GetComponent(typeof(CS.UnityEngine.RectTransform))
+  if cRt then CS.UnityEngine.UI.LayoutRebuilder.ForceRebuildLayoutImmediate(cRt) end
+  CS.UnityEngine.Debug.Log('[BBHost-Gfx] Injected PC Graphics Enhancements section into Graphic settings')
+end
+
 local function _bb_guard_ui_finger_guide(m)
   if type(m) ~= 'table' or m._bb_ufg_guarded then return end
   m._bb_ufg_guarded = true
@@ -1243,6 +1477,10 @@ local function _bb_guard_battle_setting(m)
       if not ok2 then
         CS.UnityEngine.Debug.LogWarning('[BBHost-Display] Inject err: ' .. tostring(err2))
       end
+      local okG, errG = pcall(_bb_inject_pc_gfx_settings, self)
+      if not okG then
+        CS.UnityEngine.Debug.LogWarning('[BBHost-Gfx] Inject err: ' .. tostring(errG))
+      end
     end
   end
   if m.ui_on_hide then
@@ -1265,6 +1503,7 @@ local function _bb_guard_battle_setting(m)
         pcall(_bb_inject_action_cam_setting, self)
         pcall(_bb_inject_3d_sens_sliders, self)
         pcall(_bb_inject_display_mode_setting, self)
+        pcall(_bb_inject_pc_gfx_settings, self)
         if _G._bb_sync_basic_attack_keybind then pcall(_G._bb_sync_basic_attack_keybind) end
         if _G._bb_refresh_active_fight_hud then _G._bb_refresh_active_fight_hud() end
         return r
@@ -1384,6 +1623,22 @@ _G._bb_is_3d_view_active = function()
   if _G._bb_is_scripted_camera_active and _G._bb_is_scripted_camera_active() then return false end
   return true
 end
+local _BB_READER_OVERLAYS = {
+  'collection_tip', 'collection_main', 'collect_bag_view',
+  'archive_detail_pop', 'archive_detail_pop_new',
+  'world_dic', 'world_dic_for_story',
+  'egg_tips', 'info_tips',
+  'desc_story',
+  'fate_book_file', 'fate_book_file_preview', 'uifatebookfile',
+  'ui_treasure_chest_handbook', 'ui_act_minesweeper_handbook',
+}
+_G._bb_get_visible_reader_overlay = function()
+  if not UIMgr or not UIMgr.try_get_visible_ui then return nil end
+  for _, name in ipairs(_BB_READER_OVERLAYS) do
+    if UIMgr:try_get_visible_ui(name) then return name end
+  end
+  return nil
+end
 _G._bb_get_gameplay_block_reason = function()
   if not Global or not Global.gamemode or not Global.gamemode:gmode_is_game() then return 'not_in_game' end
   if SceneMgr and SceneMgr:check_main_scene() then return 'main_scene' end
@@ -1398,6 +1653,18 @@ _G._bb_get_gameplay_block_reason = function()
   for _, name in ipairs(overlays) do
     if UIMgr:try_get_visible_ui(name) then return 'overlay=' .. name end
   end
+  local reader = _G._bb_get_visible_reader_overlay()
+  if reader then
+    if _G._bb_last_reader_overlay ~= reader then
+      _G._bb_last_reader_overlay = reader
+      if Global and Global.input_mgr and Global.input_mgr.release_all_input_key then
+        pcall(Global.input_mgr.release_all_input_key, Global.input_mgr)
+      end
+      _G._bb_lua_mouse0_held = false
+    end
+    return 'overlay=' .. reader
+  end
+  _G._bb_last_reader_overlay = nil
   return ''
 end
 _G._bb_is_action_cam_gameplay = function()
@@ -2087,6 +2354,17 @@ _G._bb_handle_stage_escape = function()
   if not Global or not Global.gamemode or not Global.gamemode:gmode_is_game() then return false end
   if SceneMgr and SceneMgr:check_main_scene() then return false end
   if not UIMgr then return false end
+  local reader = _G._bb_get_visible_reader_overlay and _G._bb_get_visible_reader_overlay()
+  if reader then
+    local rui = UIMgr:try_get_visible_ui(reader)
+    if rui and rui.ui_hide then
+      pcall(function() rui:ui_hide() end)
+    elseif UIMgr.try_hide_ui then
+      pcall(function() UIMgr:try_hide_ui(reader) end)
+    end
+    CS.UnityEngine.Debug.Log('[BBHost-Escape] Closed reader overlay: ' .. reader)
+    return true
+  end
   local closeOrder = {'ui_player_exit_tip', 'battle_setting', 'battle_setting_main', 'graphic_guide_main', 'ui_guide', 'battle_bag4'}
   for _, name in ipairs(closeOrder) do
     local ui = UIMgr:try_get_visible_ui(name)
@@ -2144,8 +2422,11 @@ local function _bb_guard_input_mgr(m)
   if m.on_key then
     m._bb_orig_on_key = m.on_key
     m.on_key = function(self, keycode, ...)
+      local kInt = _bb_to_key_int(keycode)
+      if _G._bb_get_visible_reader_overlay and _G._bb_get_visible_reader_overlay() and kInt ~= 27 then
+        return
+      end
       if _G._bb_is_3d_view_active and _G._bb_is_3d_view_active() then
-        local kInt = _bb_to_key_int(keycode)
         local allowed = _G._bb_is_mouse0_attack_allowed()
         if _bb_key_diag_count < 10 and (kInt == 323 or kInt == 113 or kInt == 101 or kInt == 114 or kInt == 118 or kInt == 304 or kInt == 32) then
           _bb_key_diag_count = _bb_key_diag_count + 1
@@ -2457,7 +2738,7 @@ local function _bb_patch_login_version_label(ui)
   if type(ui) == 'table' and ui.v_uicompents and ui.v_uicompents.EditionID_txt then
     local ok, t = pcall(function() return ui.v_uicompents.EditionID_txt.text end)
     if ok and type(t) == 'string' and string.find(t, 'GLAndroid', 1, true) then
-      ui.v_uicompents.EditionID_txt.text = string.gsub(t, 'GLAndroid', 'v1.0-Pre-Release-1')
+      ui.v_uicompents.EditionID_txt.text = string.gsub(t, 'GLAndroid', 'v1.0-Pre-Release-2')
     end
   end
   for _, goname in ipairs({'EditionID_', 'EditionID'}) do
@@ -2465,7 +2746,7 @@ local function _bb_patch_login_version_label(ui)
     if go then
       local txt = go:GetComponent(typeof(CS.UnityEngine.UI.Text)) or go:GetComponent(typeof(CS.TMPro.TMP_Text))
       if txt and type(txt.text) == 'string' and string.find(txt.text, 'GLAndroid', 1, true) then
-        txt.text = string.gsub(txt.text, 'GLAndroid', 'v1.0-Pre-Release-1')
+        txt.text = string.gsub(txt.text, 'GLAndroid', 'v1.0-Pre-Release-2')
       end
     end
   end
@@ -4330,6 +4611,1212 @@ return ''
             catch { }
         }
 
+        private static void ApplyFirstInstallDefaults()
+        {
+            try
+            {
+                bool changed = false;
+                if (!PlayerPrefs.HasKey("BB_3DView"))
+                {
+                    PlayerPrefs.SetInt("BB_3DView", 1);
+                    changed = true;
+                    Debug.Log("[BBHost-Defaults] First launch: set BB_3DView=1 (3D View)");
+                }
+                if (!PlayerPrefs.HasKey("SelectLanguageKey"))
+                {
+                    PlayerPrefs.SetInt("SelectLanguageKey", 3);
+                    changed = true;
+                    Debug.Log("[BBHost-Defaults] First launch: set SelectLanguageKey=3 (English)");
+                }
+                if (!PlayerPrefs.HasKey("SelectTextLanguageKey"))
+                {
+                    PlayerPrefs.SetInt("SelectTextLanguageKey", 3);
+                    changed = true;
+                    Debug.Log("[BBHost-Defaults] First launch: set SelectTextLanguageKey=3 (English)");
+                }
+                if (!PlayerPrefs.HasKey("SelectStoryVoiceLanguageKey"))
+                {
+                    PlayerPrefs.SetInt("SelectStoryVoiceLanguageKey", 3);
+                    changed = true;
+                    Debug.Log("[BBHost-Defaults] First launch: set SelectStoryVoiceLanguageKey=3 (English)");
+                }
+                if (!PlayerPrefs.HasKey("BUDDY_VOICE_LANGUAGE_LIST_KEY"))
+                {
+                    PlayerPrefs.SetString("BUDDY_VOICE_LANGUAGE_LIST_KEY", "EN");
+                    changed = true;
+                    Debug.Log("[BBHost-Defaults] First launch: set BUDDY_VOICE_LANGUAGE_LIST_KEY=EN");
+                }
+                if (changed)
+                {
+                    PlayerPrefs.Save();
+                }
+                else
+                {
+                    Debug.Log($"[BBHost-Defaults] Existing prefs preserved (BB_3DView={PlayerPrefs.GetInt("BB_3DView", -1)}, SelectLanguageKey={PlayerPrefs.GetInt("SelectLanguageKey", -1)}, SelectTextLanguageKey={PlayerPrefs.GetInt("SelectTextLanguageKey", -1)}, SelectStoryVoiceLanguageKey={PlayerPrefs.GetInt("SelectStoryVoiceLanguageKey", -1)}, BUDDY_VOICE_LANGUAGE_LIST_KEY={PlayerPrefs.GetString("BUDDY_VOICE_LANGUAGE_LIST_KEY", "")})");
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[BBHost-Defaults] Failed applying first-install defaults: " + ex.Message);
+            }
+        }
+
+        private void CaptureOriginalQualitySettings()
+        {
+            if (_gfxOrigQualityCaptured) return;
+            _gfxOrigQualityCaptured = true;
+            _origAniso = QualitySettings.anisotropicFiltering;
+            _origMasterTexLimit = QualitySettings.masterTextureLimit;
+            _origLodBias = QualitySettings.lodBias;
+            _origPixelLights = QualitySettings.pixelLightCount;
+            _origShadowRes = QualitySettings.shadowResolution;
+            _origShadowCascades = QualitySettings.shadowCascades;
+            _origShadowProj = QualitySettings.shadowProjection;
+            if (_debugEnabled)
+            {
+                Debug.Log($"[BBHost-Gfx] Captured original QualitySettings: aniso={_origAniso}, masterTexLimit={_origMasterTexLimit}, lodBias={_origLodBias:F2}, pixelLights={_origPixelLights}, shadowRes={_origShadowRes}, cascades={_origShadowCascades}, shadowProj={_origShadowProj}");
+            }
+        }
+
+        private void LoadPcGraphicsPrefs()
+        {
+            _gfxNativeRes = Mathf.Clamp(PlayerPrefs.GetInt("BBGfx_NativeRes", 0), 0, 1);
+            _gfxShadowRes = Mathf.Clamp(PlayerPrefs.GetInt("BBGfx_ShadowRes", 0), 0, 2);
+            _gfxQualityBoost = Mathf.Clamp(PlayerPrefs.GetInt("BBGfx_QualityBoost", 0), 0, 2);
+            _gfxWaterReflLevel = Mathf.Clamp(PlayerPrefs.GetInt("BBGfx_WaterRefl", 0), 0, 3);
+        }
+
+        private void ApplyPcGraphicsQualityOverrides()
+        {
+            CaptureOriginalQualitySettings();
+
+            // Scene Quality Boost
+            if (_gfxQualityBoost == 0)
+            {
+                QualitySettings.anisotropicFiltering = _origAniso;
+                QualitySettings.masterTextureLimit = _origMasterTexLimit;
+                QualitySettings.lodBias = _origLodBias;
+                QualitySettings.pixelLightCount = _origPixelLights;
+            }
+            else if (_gfxQualityBoost == 1)
+            {
+                QualitySettings.anisotropicFiltering = AnisotropicFiltering.Enable;
+                QualitySettings.masterTextureLimit = 0;
+                QualitySettings.lodBias = 1.50f;
+                QualitySettings.pixelLightCount = 4;
+            }
+            else
+            {
+                QualitySettings.anisotropicFiltering = AnisotropicFiltering.Enable;
+                QualitySettings.masterTextureLimit = 0;
+                QualitySettings.lodBias = 2.00f;
+                QualitySettings.pixelLightCount = 8;
+            }
+
+            // Shadow Resolution
+            if (_gfxShadowRes == 0)
+            {
+                BBAdvGfxShadowLock.TargetSize = 0;
+                QualitySettings.shadowResolution = _origShadowRes;
+                QualitySettings.shadowCascades = _origShadowCascades;
+                QualitySettings.shadowProjection = _origShadowProj;
+            }
+            else if (_gfxShadowRes == 1)
+            {
+                BBAdvGfxShadowLock.TargetSize = 1024;
+                QualitySettings.shadowResolution = ShadowResolution.High;
+                QualitySettings.shadowCascades = 2;
+                QualitySettings.shadowProjection = ShadowProjection.StableFit;
+            }
+            else
+            {
+                BBAdvGfxShadowLock.TargetSize = 2048;
+                QualitySettings.shadowResolution = ShadowResolution.VeryHigh;
+                QualitySettings.shadowCascades = 4;
+                QualitySettings.shadowProjection = ShadowProjection.CloseFit;
+            }
+        }
+
+        public void ApplyPcGraphicsSettings()
+        {
+            LoadPcGraphicsPrefs();
+            ApplyPcGraphicsQualityOverrides();
+            _lastAdvGfxDiagKey = "";
+            _advGfxPollTimer = 0f;
+            _advGfxLastActiveGroupCount = -1;
+
+            // Reconfigure existing water groups live without restarting
+            if (_gfxWaterReflLevel == 0)
+            {
+                PruneWaterReflGroups();
+                foreach (var g in _advGfxWaterReflGroups)
+                {
+                    if (g.LeaderComponent != null && g.LeaderComponent.enabled)
+                        g.LeaderComponent.enabled = false;
+                    ApplySharedTexToFollowers(g, null, 0.25f, true);
+                    RestoreLeaderStrength(g);
+                }
+            }
+            else
+            {
+                GetWaterReflTierParams(_gfxWaterReflLevel, out int texSize, out float strength, out _, out _);
+                Type sprType = GetScenePlanarReflectionType();
+                PruneWaterReflGroups();
+                foreach (var g in _advGfxWaterReflGroups)
+                {
+                    if (sprType != null && g.LeaderComponent != null)
+                    {
+                        SetSprField(sprType, g.LeaderComponent, "PerformanceMode", true);
+                        SetSprField(sprType, g.LeaderComponent, "KAWASE_BLUR", true);
+                        SetSprField(sprType, g.LeaderComponent, "mTextureSize", texSize);
+                        SetSprField(sprType, g.LeaderComponent, "ClipPlaneOffset", 0.015f);
+                        SetSprField(sprType, g.LeaderComponent, "ReflectionStrength", strength);
+                    }
+                }
+            }
+
+            Debug.Log($"[BBHost-Gfx] Applied settings: NativeRes={_gfxNativeRes}, ShadowRes={_gfxShadowRes}, QualityBoost={_gfxQualityBoost}, WaterRefl={_gfxWaterReflLevel}");
+            PollAdvancedGraphicsDiagnostics(true);
+            UpdateVisibleWaterPlanarReflections();
+        }
+
+        private static void GetWaterReflTierParams(int level, out int texSize, out float strength, out int maxGroups, out float minArea)
+        {
+            switch (level)
+            {
+                case 1: // Low
+                    texSize = 256; strength = 0.22f; maxGroups = 1; minArea = 0f; break;
+                case 2: // Medium
+                    texSize = 512; strength = 0.25f; maxGroups = 2; minArea = 1000f; break;
+                case 3: // High
+                    texSize = 1024; strength = 0.30f; maxGroups = int.MaxValue; minArea = 0f; break;
+                default:
+                    texSize = 0; strength = 0f; maxGroups = 0; minArea = 0f; break;
+            }
+        }
+
+        private void OnAdvGfxSceneLoaded(UnityEngine.SceneManagement.Scene scene, UnityEngine.SceneManagement.LoadSceneMode mode)
+        {
+            ApplyPcGraphicsQualityOverrides();
+            _lastAdvGfxDiagKey = "";
+            _advGfxPollTimer = 0.25f;
+            _advGfxWaterReflVerifyTimer = -1f;
+            _advGfxLastActiveGroupCount = -1;
+            PruneWaterReflGroups();
+        }
+
+        private void PollAdvancedGraphicsDiagnostics(bool forceImmediate = false)
+        {
+            if (!forceImmediate)
+            {
+                _advGfxPollTimer -= Time.unscaledDeltaTime;
+                if (_advGfxPollTimer > 0f) return;
+                _advGfxPollTimer = 1.0f;
+            }
+
+            bool anyEnhanced = (_gfxNativeRes > 0 || _gfxShadowRes > 0 || _gfxQualityBoost > 0 || _gfxWaterReflLevel > 0);
+            if (!forceImmediate && !anyEnhanced && !_debugEnabled) return;
+
+            try
+            {
+                string sceneName = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name ?? "";
+                Camera cam = Camera.main;
+                if (cam == null)
+                {
+                    var allCams = Camera.allCameras;
+                    for (int i = 0; i < allCams.Length; i++)
+                    {
+                        if (allCams[i] != null && allCams[i].name == "GameCamera")
+                        {
+                            cam = allCams[i];
+                            break;
+                        }
+                    }
+                    if (cam == null && allCams.Length > 0) cam = allCams[0];
+                }
+                int camId = cam != null ? cam.GetInstanceID() : 0;
+                int rtId = (cam != null && cam.targetTexture != null) ? cam.targetTexture.GetInstanceID() : 0;
+                string key = $"{sceneName}|{camId}|{rtId}|{_gfxNativeRes}|{_gfxShadowRes}|{_gfxQualityBoost}|{_gfxWaterReflLevel}";
+                if (!forceImmediate && key == _lastAdvGfxDiagKey) return;
+                _lastAdvGfxDiagKey = key;
+
+                ApplyPcGraphicsQualityOverrides();
+
+                RenderTexture sceneRt = null;
+                if (cam != null && cam.targetTexture != null && cam.targetTexture.name == "SceneCameraRT")
+                {
+                    sceneRt = cam.targetTexture;
+                }
+                else
+                {
+                    var rts = Resources.FindObjectsOfTypeAll<RenderTexture>();
+                    for (int i = 0; i < rts.Length; i++)
+                    {
+                        if (rts[i] != null && rts[i].name == "SceneCameraRT")
+                        {
+                            sceneRt = rts[i];
+                            break;
+                        }
+                    }
+                }
+
+                Camera shadowCam = null;
+                var allCamsDiag = Camera.allCameras;
+                for (int i = 0; i < allCamsDiag.Length; i++)
+                {
+                    if (allCamsDiag[i] != null && allCamsDiag[i].name == "ShadowCamera")
+                    {
+                        shadowCam = allCamsDiag[i];
+                        break;
+                    }
+                }
+                if (shadowCam == null)
+                {
+                    var allCamsRes = Resources.FindObjectsOfTypeAll<Camera>();
+                    for (int i = 0; i < allCamsRes.Length; i++)
+                    {
+                        if (allCamsRes[i] != null && allCamsRes[i].name == "ShadowCamera")
+                        {
+                            shadowCam = allCamsRes[i];
+                            break;
+                        }
+                    }
+                }
+
+                // Native Scene Resolution (On = Screen res, Off = restore captured original)
+                if (sceneRt != null)
+                {
+                    int rtKey = sceneRt.GetInstanceID();
+                    if (!_origSceneRTStates.TryGetValue(rtKey, out var origRt))
+                    {
+                        origRt = new RtOrigState
+                        {
+                            Width = sceneRt.width,
+                            Height = sceneRt.height,
+                            Format = sceneRt.format,
+                            Depth = sceneRt.depth,
+                            AA = sceneRt.antiAliasing,
+                            Filter = sceneRt.filterMode,
+                            Wrap = sceneRt.wrapMode
+                        };
+                        _origSceneRTStates[rtKey] = origRt;
+                    }
+
+                    int targetW = _gfxNativeRes > 0 ? Screen.width : origRt.Width;
+                    int targetH = _gfxNativeRes > 0
+                        ? ((Screen.height > 1 && (Screen.height % 2) == 1) ? Screen.height - 1 : Screen.height)
+                        : origRt.Height;
+                    RenderTextureFormat targetFmt = _gfxNativeRes > 0 ? RenderTextureFormat.ARGBHalf : origRt.Format;
+                    int targetDepth = _gfxNativeRes > 0 ? 24 : origRt.Depth;
+                    int targetAA = _gfxNativeRes > 0 ? 4 : origRt.AA;
+
+                    bool needResize = (sceneRt.width != targetW || sceneRt.height != targetH);
+                    if (needResize)
+                    {
+                        int oldW = sceneRt.width;
+                        int oldH = sceneRt.height;
+                        var boundCams = new List<Camera>();
+                        foreach (var c in Resources.FindObjectsOfTypeAll<Camera>())
+                        {
+                            if (c != null && c.targetTexture == sceneRt) boundCams.Add(c);
+                        }
+                        try
+                        {
+                            sceneRt.Release();
+                            sceneRt.width = targetW;
+                            sceneRt.height = targetH;
+                            sceneRt.format = targetFmt;
+                            sceneRt.depth = targetDepth;
+                            sceneRt.antiAliasing = targetAA;
+                            sceneRt.Create();
+                            for (int i = 0; i < boundCams.Count; i++)
+                            {
+                                if (boundCams[i] != null) boundCams[i].targetTexture = sceneRt;
+                            }
+                            Debug.Log($"[BBHost-Gfx] SceneCameraRT: {oldW}x{oldH} -> {sceneRt.width}x{sceneRt.height} (fmt={sceneRt.format}, depth={sceneRt.depth}, aa={sceneRt.antiAliasing})");
+                        }
+                        catch (Exception rtex)
+                        {
+                            Debug.LogWarning($"[BBHost-Gfx] SceneCameraRT resize failed: {rtex.Message}");
+                        }
+                    }
+                }
+
+                // Shadow Resolution (Off = restore captured original, Medium = 1024, High = 2048)
+                if (shadowCam != null && _gfxShadowRes > 0)
+                {
+                    if (shadowCam.GetComponent<BBAdvGfxShadowLock>() == null)
+                    {
+                        shadowCam.gameObject.AddComponent<BBAdvGfxShadowLock>();
+                    }
+                }
+                if (shadowCam != null && shadowCam.targetTexture != null && shadowCam.targetTexture.name == "shadow")
+                {
+                    var shRt = shadowCam.targetTexture;
+                    int shKey = shRt.GetInstanceID();
+                    if (!_origShadowRTStates.TryGetValue(shKey, out var origSh))
+                    {
+                        origSh = new RtOrigState
+                        {
+                            Width = shRt.width,
+                            Height = shRt.height,
+                            Format = shRt.format,
+                            Depth = shRt.depth,
+                            AA = shRt.antiAliasing,
+                            Filter = shRt.filterMode,
+                            Wrap = shRt.wrapMode
+                        };
+                        _origShadowRTStates[shKey] = origSh;
+                    }
+
+                    int desiredShadow = _gfxShadowRes == 1 ? 1024 : (_gfxShadowRes == 2 ? 2048 : origSh.Width);
+                    int desiredShadowH = _gfxShadowRes > 0 ? desiredShadow : origSh.Height;
+                    if (shRt.width != desiredShadow || shRt.height != desiredShadowH)
+                    {
+                        int sOldW = shRt.width;
+                        int sOldH = shRt.height;
+                        try
+                        {
+                            shRt.Release();
+                            shRt.width = desiredShadow;
+                            shRt.height = desiredShadowH;
+                            shRt.format = origSh.Format;
+                            shRt.depth = origSh.Depth;
+                            shRt.filterMode = origSh.Filter;
+                            shRt.wrapMode = origSh.Wrap;
+                            shRt.antiAliasing = origSh.AA;
+                            shRt.Create();
+                            shadowCam.targetTexture = shRt;
+                            Debug.Log($"[BBHost-Gfx] ShadowCamera RT 'shadow': {sOldW}x{sOldH} -> {shRt.width}x{shRt.height}");
+                        }
+                        catch (Exception shex)
+                        {
+                            Debug.LogWarning($"[BBHost-Gfx] ShadowCamera RT resize failed: {shex.Message}");
+                        }
+                    }
+                }
+
+                if (_debugEnabled)
+                {
+                    string camInfo = cam != null
+                        ? $"{cam.name}(allowHDR={cam.allowHDR}, rt={(cam.targetTexture != null ? $"{cam.targetTexture.name}:{cam.targetTexture.width}x{cam.targetTexture.height}/{cam.targetTexture.format}" : "none")})"
+                        : "none";
+                    string sceneRtInfo = sceneRt != null
+                        ? $"present({sceneRt.width}x{sceneRt.height}, vs Screen={Screen.width}x{Screen.height}, fmt={sceneRt.format}, depth={sceneRt.depth}, aa={sceneRt.antiAliasing})"
+                        : $"absent(Screen={Screen.width}x{Screen.height})";
+                    string shadowCamInfo = shadowCam != null
+                        ? (shadowCam.targetTexture != null
+                            ? $"present(rt={shadowCam.targetTexture.name}:{shadowCam.targetTexture.width}x{shadowCam.targetTexture.height})"
+                            : "present(rt=none)")
+                        : "absent";
+                    Debug.Log($"[BBHost-Gfx] scene={sceneName} cam={camInfo} SceneCameraRT={sceneRtInfo} ShadowCamera={shadowCamInfo}");
+                    Debug.Log($"[BBHost-Gfx] QualitySettings: aniso={QualitySettings.anisotropicFiltering}, masterTexLimit={QualitySettings.masterTextureLimit}, lodBias={QualitySettings.lodBias:F2}, pixelLights={QualitySettings.pixelLightCount}, shadowRes={QualitySettings.shadowResolution}, cascades={QualitySettings.shadowCascades}, shadowProj={QualitySettings.shadowProjection}");
+                    LogReflectionDiagnosticsOnce();
+                }
+
+                if (_gfxWaterReflLevel > 0 && cam != null && cam.name == "GameCamera")
+                {
+                    EnsureWaterPlanarReflections(sceneName, cam);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (_debugEnabled) Debug.LogWarning("[BBHost-Gfx] Diag error: " + ex.Message);
+            }
+        }
+
+        private Type GetScenePlanarReflectionType()
+        {
+            if (_advGfxSprTypeLookedUp) return _advGfxSprType;
+            _advGfxSprTypeLookedUp = true;
+            try
+            {
+                foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    try
+                    {
+                        var t = asm.GetType("ScenePlanarReflection", false);
+                        if (t != null) { _advGfxSprType = t; break; }
+                        foreach (var at in asm.GetTypes())
+                        {
+                            if (at != null && at.Name == "ScenePlanarReflection")
+                            {
+                                _advGfxSprType = at;
+                                break;
+                            }
+                        }
+                        if (_advGfxSprType != null) break;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return _advGfxSprType;
+        }
+
+        private static bool SetSprField(Type t, object target, string fieldName, object value)
+        {
+            var fi = t.GetField(fieldName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            if (fi == null) return false;
+            try
+            {
+                if (fi.FieldType == typeof(LayerMask) && value is int iv)
+                {
+                    fi.SetValue(target, new LayerMask { value = iv });
+                }
+                else
+                {
+                    fi.SetValue(target, value);
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[BBHost-AdvGfx] ScenePlanarReflection.{fieldName} set failed: {ex.Message}");
+                return false;
+            }
+        }
+
+        private void EnsureSprReflectionFields()
+        {
+            if (_advGfxSprFieldsLookedUp) return;
+            Type sprType = GetScenePlanarReflectionType();
+            if (sprType == null) return;
+            _advGfxSprFieldsLookedUp = true;
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            _advGfxSprRtFi = sprType.GetField("RTReflectionTex", flags);
+            _advGfxSprRtBlurFi = sprType.GetField("RTReflectionTexBlur", flags);
+        }
+
+        private void PruneWaterReflGroups()
+        {
+            for (int i = _advGfxWaterReflGroups.Count - 1; i >= 0; i--)
+            {
+                var g = _advGfxWaterReflGroups[i];
+                if (g == null || g.Leader == null || g.LeaderComponent == null)
+                {
+                    _advGfxWaterReflGroups.RemoveAt(i);
+                    continue;
+                }
+                g.Members.RemoveAll(m => m == null);
+                if (g.Members.Count == 0)
+                {
+                    _advGfxWaterReflGroups.RemoveAt(i);
+                }
+            }
+        }
+
+        private int ComputeTightenedReflectLayers(string sceneName, Camera gameCam)
+        {
+            const int BASE_MASK = unchecked((int)0xFFE5FF37);
+            if (_advGfxSceneReflectMasks.TryGetValue(sceneName, out int cached))
+            {
+                return cached;
+            }
+
+            bool logLayers = _debugEnabled && _advGfxLoggedLayerMaskScenes.Add(sceneName);
+            if (logLayers)
+            {
+                var baseNames = new List<string>();
+                for (int bit = 0; bit < 32; bit++)
+                {
+                    if ((BASE_MASK & (1 << bit)) == 0) continue;
+                    string ln = LayerMask.LayerToName(bit);
+                    baseNames.Add(string.IsNullOrEmpty(ln) ? $"{bit}:<unnamed>" : $"{bit}:{ln}");
+                }
+                Debug.Log($"[BBHost-AdvGfx] BaseReflectLayers(scene={sceneName}, mask=0x{BASE_MASK:X8}): [{string.Join(", ", baseNames)}]");
+            }
+
+            int mask = (gameCam != null ? gameCam.cullingMask : ~0) & BASE_MASK;
+            var excluded = new List<string>();
+            string[] excludeTokens = new string[]
+            {
+                "ui", "effect", "fx", "particle", "grass", "foliage",
+                "decal", "trigger", "shadow", "outline", "post", "water", "fog"
+            };
+            string[] keepTokens = new string[]
+            {
+                "default", "character", "scene", "wall", "ground"
+            };
+
+            for (int bit = 0; bit < 32; bit++)
+            {
+                int bitMask = (1 << bit);
+                if ((mask & bitMask) == 0) continue;
+                string ln = LayerMask.LayerToName(bit);
+                if (string.IsNullOrEmpty(ln)) continue;
+                string low = ln.ToLowerInvariant();
+
+                bool forceKeep = false;
+                for (int k = 0; k < keepTokens.Length; k++)
+                {
+                    if (low.Contains(keepTokens[k])) { forceKeep = true; break; }
+                }
+                if (forceKeep) continue;
+
+                for (int e = 0; e < excludeTokens.Length; e++)
+                {
+                    if (low.Contains(excludeTokens[e]))
+                    {
+                        mask &= ~bitMask;
+                        excluded.Add($"{bit}:{ln}");
+                        break;
+                    }
+                }
+            }
+
+            if (mask == 0) mask = BASE_MASK;
+            _advGfxSceneReflectMasks[sceneName] = mask;
+            if (logLayers)
+            {
+                Debug.Log($"[BBHost-AdvGfx] TightenedReflectLayers(scene={sceneName}, mask=0x{mask:X8}, excluded=[{string.Join(", ", excluded)}])");
+            }
+            return mask;
+        }
+
+        private sealed class WaterCandidate
+        {
+            public Renderer Renderer;
+            public string SceneName;
+            public float PlaneY;
+            public float Area;
+            public string MatName;
+        }
+
+        private void EnsureWaterPlanarReflections(string sceneName, Camera gameCam)
+        {
+            Type sprType = GetScenePlanarReflectionType();
+            if (sprType == null)
+            {
+                Debug.LogWarning("[BBHost-AdvGfx] WaterRefl: ScenePlanarReflection type not found");
+                return;
+            }
+
+            if (_gfxWaterReflLevel <= 0) return;
+
+            EnsureSprReflectionFields();
+            PruneWaterReflGroups();
+
+            GetWaterReflTierParams(_gfxWaterReflLevel, out int tierTexSize, out float tierStrength, out _, out _);
+            bool logOtherShaders = _debugEnabled && !_advGfxLoggedOtherWaterScenes.Contains(sceneName);
+            HashSet<string> otherWaterShaders = logOtherShaders ? new HashSet<string>(StringComparer.Ordinal) : null;
+            int reflectMask = ComputeTightenedReflectLayers(sceneName, gameCam);
+            const float PLANE_Y_TOL = 0.25f;
+
+            var pending = new List<WaterCandidate>();
+            foreach (var r in Resources.FindObjectsOfTypeAll<Renderer>())
+            {
+                if (r == null || r.gameObject == null || !r.gameObject.scene.IsValid()) continue;
+                if (!r.gameObject.activeInHierarchy || !r.enabled) continue;
+
+                Material[] mats;
+                try { mats = r.sharedMaterials; }
+                catch { continue; }
+                if (mats == null) continue;
+
+                string waterMatName = null;
+                for (int i = 0; i < mats.Length; i++)
+                {
+                    var m = mats[i];
+                    if (m == null || m.shader == null) continue;
+                    string shName = m.shader.name;
+                    if (shName == "Game/WaterAdvance")
+                    {
+                        if (waterMatName == null) waterMatName = m.name;
+                    }
+                    else if (logOtherShaders && !string.IsNullOrEmpty(shName))
+                    {
+                        if (shName.IndexOf("Water", StringComparison.OrdinalIgnoreCase) >= 0
+                            || shName.IndexOf("Mirror", StringComparison.OrdinalIgnoreCase) >= 0
+                            || shName.IndexOf("Reflect", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            otherWaterShaders.Add(shName);
+                        }
+                    }
+                }
+                if (waterMatName == null) continue;
+
+                int rid = r.GetInstanceID();
+                if (_advGfxWaterReflMemberIds.Contains(rid)) continue;
+
+                Bounds b = r.bounds;
+                float area = Mathf.Max(0f, b.size.x * b.size.z);
+                if (area <= 0.001f) area = Mathf.Max(0f, b.size.x * b.size.y * b.size.z);
+
+                pending.Add(new WaterCandidate
+                {
+                    Renderer = r,
+                    SceneName = r.gameObject.scene.name,
+                    PlaneY = b.center.y,
+                    Area = area,
+                    MatName = waterMatName
+                });
+            }
+
+            if (logOtherShaders)
+            {
+                _advGfxLoggedOtherWaterScenes.Add(sceneName);
+                if (otherWaterShaders.Count > 0)
+                {
+                    Debug.Log($"[BBHost-AdvGfx] OtherWaterShaders(scene={sceneName}, count={otherWaterShaders.Count}): [{string.Join(", ", otherWaterShaders)}]");
+                }
+                else
+                {
+                    Debug.Log($"[BBHost-AdvGfx] OtherWaterShaders(scene={sceneName}, count=0): []");
+                }
+            }
+
+            if (pending.Count == 0) return;
+
+            bool changed = false;
+            var remaining = new List<WaterCandidate>();
+
+            // Attach late-loaded renderers into matching existing Y groups as followers (disable any stray SPR)
+            foreach (var c in pending)
+            {
+                WaterReflGroup matched = null;
+                foreach (var g in _advGfxWaterReflGroups)
+                {
+                    if (g.SceneName == c.SceneName && Mathf.Abs(c.PlaneY - g.PlaneY) <= PLANE_Y_TOL)
+                    {
+                        matched = g;
+                        break;
+                    }
+                }
+                if (matched != null)
+                {
+                    var stray = c.Renderer.gameObject.GetComponent(sprType) as MonoBehaviour;
+                    if (stray != null && stray != matched.LeaderComponent && stray.enabled)
+                    {
+                        stray.enabled = false;
+                    }
+                    matched.Members.Add(c.Renderer);
+                    _advGfxWaterReflMemberIds.Add(c.Renderer.GetInstanceID());
+                    changed = true;
+                    Debug.Log($"[BBHost-AdvGfx] WaterRefl follower '{c.Renderer.gameObject.name}' joined group Y={matched.PlaneY:F2} (leader='{matched.Leader.name}')");
+                }
+                else
+                {
+                    remaining.Add(c);
+                }
+            }
+
+            // Cluster remaining candidates by (SceneName, PlaneY tolerance 0.25f)
+            var clusters = new List<List<WaterCandidate>>();
+            foreach (var c in remaining)
+            {
+                List<WaterCandidate> targetCluster = null;
+                foreach (var cl in clusters)
+                {
+                    if (cl[0].SceneName == c.SceneName && Mathf.Abs(c.PlaneY - cl[0].PlaneY) <= PLANE_Y_TOL)
+                    {
+                        targetCluster = cl;
+                        break;
+                    }
+                }
+                if (targetCluster == null)
+                {
+                    targetCluster = new List<WaterCandidate>();
+                    clusters.Add(targetCluster);
+                }
+                targetCluster.Add(c);
+            }
+
+            foreach (var cl in clusters)
+            {
+                // Pick the single largest horizontal bounds area renderer as the leader
+                WaterCandidate leaderCand = cl[0];
+                float avgY = 0f;
+                for (int i = 0; i < cl.Count; i++)
+                {
+                    avgY += cl[i].PlaneY;
+                    if (cl[i].Area > leaderCand.Area) leaderCand = cl[i];
+                }
+                avgY /= cl.Count;
+
+                int groupMask = ComputeTightenedReflectLayers(leaderCand.SceneName, gameCam);
+                MonoBehaviour leaderComp = leaderCand.Renderer.gameObject.GetComponent(sprType) as MonoBehaviour;
+                if (leaderComp == null)
+                {
+                    try { leaderComp = leaderCand.Renderer.gameObject.AddComponent(sprType) as MonoBehaviour; }
+                    catch (Exception ex)
+                    {
+                        Debug.LogWarning($"[BBHost-AdvGfx] WaterRefl attach failed on leader '{leaderCand.Renderer.gameObject.name}': {ex.Message}");
+                        continue;
+                    }
+                }
+                if (leaderComp == null) continue;
+
+                SetSprField(sprType, leaderComp, "PerformanceMode", true);
+                SetSprField(sprType, leaderComp, "KAWASE_BLUR", true);
+                SetSprField(sprType, leaderComp, "mTextureSize", tierTexSize);
+                SetSprField(sprType, leaderComp, "ClipPlaneOffset", 0.015f);
+                SetSprField(sprType, leaderComp, "ReflectionStrength", tierStrength);
+                SetSprField(sprType, leaderComp, "ReflectLayers", groupMask);
+                leaderComp.enabled = false;
+
+                float origStr = -1f;
+                try
+                {
+                    var lm = leaderCand.Renderer.sharedMaterials;
+                    if (lm != null)
+                    {
+                        for (int i = 0; i < lm.Length; i++)
+                        {
+                            var m = lm[i];
+                            if (m != null && m.shader != null && m.shader.name == "Game/WaterAdvance" && m.HasProperty("_ReflectionStrength"))
+                            {
+                                origStr = m.GetFloat("_ReflectionStrength");
+                                break;
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                var grp = new WaterReflGroup
+                {
+                    SceneName = leaderCand.SceneName,
+                    PlaneY = avgY,
+                    LeaderArea = leaderCand.Area,
+                    Leader = leaderCand.Renderer,
+                    LeaderComponent = leaderComp,
+                    OrigStrength = origStr,
+                    Configured = true
+                };
+
+                var memberNames = new List<string>();
+                for (int i = 0; i < cl.Count; i++)
+                {
+                    var cand = cl[i];
+                    if (cand != leaderCand)
+                    {
+                        var stray = cand.Renderer.gameObject.GetComponent(sprType) as MonoBehaviour;
+                        if (stray != null && stray.enabled)
+                        {
+                            stray.enabled = false;
+                        }
+                    }
+                    grp.Members.Add(cand.Renderer);
+                    _advGfxWaterReflMemberIds.Add(cand.Renderer.GetInstanceID());
+                    memberNames.Add(cand.Renderer.gameObject.name);
+                }
+
+                _advGfxWaterReflGroups.Add(grp);
+                changed = true;
+                if (_debugEnabled)
+                {
+                    Debug.Log($"[BBHost-AdvGfx] WaterRefl group(scene={grp.SceneName}, Y={grp.PlaneY:F2}, leader='{grp.Leader.gameObject.name}', area={leaderCand.Area:F1}, members=[{string.Join(", ", memberNames)}], size={tierTexSize}, blur=True, perf=True, strength={tierStrength:F2}, mask=0x{groupMask:X8})");
+                }
+            }
+
+            if (changed)
+            {
+                _advGfxLastActiveGroupCount = -1;
+                _advGfxWaterReflVerifyTimer = 1.0f;
+                UpdateVisibleWaterPlanarReflections();
+            }
+        }
+
+        private Texture GetLeaderReflectionTexture(WaterReflGroup grp)
+        {
+            if (grp.Leader != null)
+            {
+                Material[] mats = null;
+                try { mats = grp.Leader.sharedMaterials; } catch { }
+                if (mats != null)
+                {
+                    for (int i = 0; i < mats.Length; i++)
+                    {
+                        var m = mats[i];
+                        if (m == null || m.shader == null || m.shader.name != "Game/WaterAdvance") continue;
+                        if (m.HasProperty("_ReflectTex"))
+                        {
+                            var tx = m.GetTexture("_ReflectTex");
+                            if (tx != null) return tx;
+                        }
+                    }
+                }
+            }
+            if (grp.LeaderComponent != null)
+            {
+                EnsureSprReflectionFields();
+                if (_advGfxSprRtFi != null)
+                {
+                    try
+                    {
+                        var rt = _advGfxSprRtFi.GetValue(grp.LeaderComponent) as Texture;
+                        if (rt != null) return rt;
+                    }
+                    catch { }
+                }
+                if (_advGfxSprRtBlurFi != null)
+                {
+                    try
+                    {
+                        var rt = _advGfxSprRtBlurFi.GetValue(grp.LeaderComponent) as Texture;
+                        if (rt != null) return rt;
+                    }
+                    catch { }
+                }
+            }
+            return null;
+        }
+
+        private static void RestoreLeaderStrength(WaterReflGroup grp)
+        {
+            if (grp == null || grp.Leader == null || grp.OrigStrength < 0f) return;
+            try
+            {
+                var mats = grp.Leader.sharedMaterials;
+                if (mats == null) return;
+                for (int i = 0; i < mats.Length; i++)
+                {
+                    var m = mats[i];
+                    if (m != null && m.shader != null && m.shader.name == "Game/WaterAdvance" && m.HasProperty("_ReflectionStrength"))
+                    {
+                        m.SetFloat("_ReflectionStrength", grp.OrigStrength);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void ApplySharedTexToFollowers(WaterReflGroup grp, Texture sharedTex, float strength, bool clearIfNull = false)
+        {
+            for (int i = 0; i < grp.Members.Count; i++)
+            {
+                var r = grp.Members[i];
+                if (r == null || r == grp.Leader) continue;
+                Material[] mats = null;
+                try { mats = r.sharedMaterials; } catch { }
+                if (mats == null) continue;
+                for (int j = 0; j < mats.Length; j++)
+                {
+                    var m = mats[j];
+                    if (m == null || m.shader == null || m.shader.name != "Game/WaterAdvance") continue;
+                    if (m.HasProperty("_ReflectTex"))
+                    {
+                        var cur = m.GetTexture("_ReflectTex");
+                        if (sharedTex != null)
+                        {
+                            if (cur != sharedTex) m.SetTexture("_ReflectTex", sharedTex);
+                        }
+                        else if (clearIfNull && grp.LastSharedTex != null && cur == grp.LastSharedTex)
+                        {
+                            m.SetTexture("_ReflectTex", null);
+                        }
+                    }
+                    if (sharedTex != null && m.HasProperty("_ReflectionStrength"))
+                    {
+                        if (Mathf.Abs(m.GetFloat("_ReflectionStrength") - strength) > 0.001f)
+                        {
+                            m.SetFloat("_ReflectionStrength", strength);
+                        }
+                    }
+                    else if (sharedTex == null && clearIfNull && grp.OrigStrength >= 0f && m.HasProperty("_ReflectionStrength"))
+                    {
+                        if (Mathf.Abs(m.GetFloat("_ReflectionStrength") - grp.OrigStrength) > 0.001f)
+                        {
+                            m.SetFloat("_ReflectionStrength", grp.OrigStrength);
+                        }
+                    }
+                }
+            }
+            grp.LastSharedTex = sharedTex;
+        }
+
+        private void UpdateVisibleWaterPlanarReflections()
+        {
+            PruneWaterReflGroups();
+            if (_advGfxWaterReflGroups.Count == 0)
+            {
+                _advGfxLastActiveGroupCount = 0;
+                return;
+            }
+
+            Camera gameCam = null;
+            var mainCam = Camera.main;
+            if (mainCam != null && mainCam.name == "GameCamera")
+            {
+                gameCam = mainCam;
+            }
+            else
+            {
+                foreach (var c in Camera.allCameras)
+                {
+                    if (c != null && c.name == "GameCamera") { gameCam = c; break; }
+                }
+            }
+
+            if (_gfxWaterReflLevel <= 0 || gameCam == null)
+            {
+                foreach (var g in _advGfxWaterReflGroups)
+                {
+                    if (g.LeaderComponent != null && g.LeaderComponent.enabled)
+                    {
+                        g.LeaderComponent.enabled = false;
+                    }
+                    ApplySharedTexToFollowers(g, null, 0f, true);
+                }
+                if (_advGfxLastActiveGroupCount != 0)
+                {
+                    _advGfxLastActiveGroupCount = 0;
+                    if (_debugEnabled && _gfxWaterReflLevel > 0)
+                    {
+                        Debug.Log($"[BBHost-AdvGfx] WaterRefl activeGroups=0/{_advGfxWaterReflGroups.Count} (no GameCamera)");
+                    }
+                }
+                return;
+            }
+
+            GetWaterReflTierParams(_gfxWaterReflLevel, out _, out float tierStrength, out int maxGroups, out float minArea);
+            string activeSceneName = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
+            GeometryUtility.CalculateFrustumPlanes(gameCam, _advGfxFrustumPlanes);
+
+            // Collect visible eligible groups (respecting tier minArea), sorted largest-first when maxGroups is capped
+            var visibleGroups = new List<WaterReflGroup>();
+            for (int gi = 0; gi < _advGfxWaterReflGroups.Count; gi++)
+            {
+                var g = _advGfxWaterReflGroups[gi];
+                if (g.SceneName != activeSceneName || g.LeaderArea < minArea) continue;
+                bool anyVisible = false;
+                for (int i = 0; i < g.Members.Count; i++)
+                {
+                    var r = g.Members[i];
+                    if (r != null && r.gameObject != null && r.gameObject.activeInHierarchy && r.enabled
+                        && GeometryUtility.TestPlanesAABB(_advGfxFrustumPlanes, r.bounds))
+                    {
+                        anyVisible = true;
+                        break;
+                    }
+                }
+                if (anyVisible) visibleGroups.Add(g);
+            }
+
+            if (visibleGroups.Count > maxGroups)
+            {
+                visibleGroups.Sort((a, b) => b.LeaderArea.CompareTo(a.LeaderArea));
+                visibleGroups.RemoveRange(maxGroups, visibleGroups.Count - maxGroups);
+            }
+
+            int activeCount = 0;
+            var activeLeaders = _debugEnabled ? new List<string>() : null;
+            for (int gi = 0; gi < _advGfxWaterReflGroups.Count; gi++)
+            {
+                var g = _advGfxWaterReflGroups[gi];
+                bool shouldEnable = visibleGroups.Contains(g);
+                if (g.LeaderComponent != null && g.LeaderComponent.enabled != shouldEnable)
+                {
+                    g.LeaderComponent.enabled = shouldEnable;
+                }
+                if (shouldEnable)
+                {
+                    activeCount++;
+                    if (activeLeaders != null)
+                        activeLeaders.Add($"{g.Leader.gameObject.name}(Y={g.PlaneY:F2}, n={g.Members.Count})");
+                    Texture sharedTex = GetLeaderReflectionTexture(g);
+                    if (sharedTex != null)
+                    {
+                        ApplySharedTexToFollowers(g, sharedTex, tierStrength, false);
+                    }
+                }
+            }
+
+            if (activeCount != _advGfxLastActiveGroupCount)
+            {
+                _advGfxLastActiveGroupCount = activeCount;
+                if (_debugEnabled)
+                {
+                    Debug.Log($"[BBHost-AdvGfx] WaterRefl activeGroups={activeCount}/{_advGfxWaterReflGroups.Count}: [{string.Join(", ", activeLeaders)}]");
+                }
+            }
+        }
+
+        private void VerifyWaterPlanarReflections()
+        {
+            EnsureSprReflectionFields();
+            PruneWaterReflGroups();
+            foreach (var g in _advGfxWaterReflGroups)
+            {
+                var comp = g.LeaderComponent;
+                if (comp == null || comp.gameObject == null) continue;
+                string rtStr = "missing-field";
+                if (_advGfxSprRtFi != null)
+                {
+                    try
+                    {
+                        var rt = _advGfxSprRtFi.GetValue(comp) as RenderTexture;
+                        rtStr = rt != null ? $"{rt.name}({rt.width}x{rt.height}/{rt.format})" : "null";
+                    }
+                    catch { rtStr = "<err>"; }
+                }
+
+                string matInfo = "no-renderer";
+                var r = g.Leader;
+                if (r != null)
+                {
+                    var mats = r.sharedMaterials;
+                    var parts = new List<string>();
+                    if (mats != null)
+                    {
+                        for (int i = 0; i < mats.Length; i++)
+                        {
+                            var m = mats[i];
+                            if (m == null || m.shader == null || m.shader.name != "Game/WaterAdvance") continue;
+                            string r1 = m.HasProperty("_ReflectTex") ? FormatGlobalTexInfo(m.GetTexture("_ReflectTex")) : "n/a";
+                            string r2 = m.HasProperty("_ReflectionTex") ? FormatGlobalTexInfo(m.GetTexture("_ReflectionTex")) : "n/a";
+                            parts.Add($"'{m.name}'(_ReflectTex={r1}, _ReflectionTex={r2})");
+                        }
+                    }
+                    matInfo = parts.Count > 0 ? string.Join(", ", parts) : "no-water-mat";
+                }
+                Debug.Log($"[BBHost-AdvGfx] WaterRefl verify leader='{comp.name}' (Y={g.PlaneY:F2}, members={g.Members.Count}, enabled={comp.enabled}): RTReflectionTex={rtStr} | {matInfo}");
+            }
+        }
+
+        private static string FormatGlobalTexInfo(Texture dt)
+        {
+            if (dt == null) return "null";
+            if (dt is RenderTexture drt)
+                return $"{drt.name}({drt.width}x{drt.height}/{drt.format})";
+            return $"{dt.name}({dt.width}x{dt.height}/{dt.GetType().Name})";
+        }
+
+        private void LogReflectionDiagnosticsOnce()
+        {
+            string customRefl = RenderSettings.customReflection != null
+                ? $"{RenderSettings.customReflection.name}({RenderSettings.customReflection.width}x{RenderSettings.customReflection.height}/{RenderSettings.customReflection.GetType().Name})"
+                : "null";
+            Debug.Log($"[BBHost-AdvGfx] RenderSettings: mode={RenderSettings.defaultReflectionMode}, res={RenderSettings.defaultReflectionResolution}, intensity={RenderSettings.reflectionIntensity:F2}, bounces={RenderSettings.reflectionBounces}, custom={customRefl}");
+
+            var allProbes = Resources.FindObjectsOfTypeAll<ReflectionProbe>();
+            var probeEntries = new List<string>();
+            foreach (var pr in allProbes)
+            {
+                if (pr == null || !pr.gameObject.scene.IsValid()) continue;
+                probeEntries.Add($"{pr.name}(mode={pr.mode}, res={pr.resolution}, hdr={pr.hdr}, refresh={pr.refreshMode}, size={pr.size.x:F1}x{pr.size.y:F1}x{pr.size.z:F1}, enabled={pr.enabled})");
+            }
+            Debug.Log($"[BBHost-AdvGfx] ReflectionProbes(count={probeEntries.Count}): [{string.Join("; ", probeEntries)}]");
+
+            var rtMatches = new List<string>();
+            foreach (var rt in Resources.FindObjectsOfTypeAll<RenderTexture>())
+            {
+                if (rt == null) continue;
+                string n = (rt.name ?? "").ToLowerInvariant();
+                bool isCube = (rt.dimension == UnityEngine.Rendering.TextureDimension.Cube);
+                if (isCube || n.Contains("reflect") || n.Contains("mirror") || n.Contains("env") || n.Contains("cube") || n.Contains("water") || n.Contains("ssr"))
+                {
+                    rtMatches.Add($"{rt.name}({rt.width}x{rt.height}, dim={rt.dimension}, fmt={rt.format}, aa={rt.antiAliasing})");
+                }
+            }
+            Debug.Log($"[BBHost-AdvGfx] ReflectionRTs(count={rtMatches.Count}): [{string.Join("; ", rtMatches)}]");
+
+            Material sampleMerge = null;
+            Material sampleWater = null;
+            foreach (var m in Resources.FindObjectsOfTypeAll<Material>())
+            {
+                if (m == null || m.shader == null) continue;
+                string sn = m.shader.name;
+                if (sampleMerge == null && sn == "Scene/SceneStandardMergeMaps") sampleMerge = m;
+                else if (sampleWater == null && sn == "Game/WaterAdvance") sampleWater = m;
+                if (sampleMerge != null && sampleWater != null) break;
+            }
+            LogReflectionMaterialProps("Scene/SceneStandardMergeMaps", sampleMerge);
+            LogReflectionMaterialProps("Game/WaterAdvance", sampleWater);
+
+            LogScenePlanarReflections();
+        }
+
+        private static void LogReflectionMaterialProps(string shaderLabel, Material mat)
+        {
+            if (mat == null)
+            {
+                Debug.Log($"[BBHost-AdvGfx] Mat[{shaderLabel}]: not loaded");
+                return;
+            }
+            var sh = mat.shader;
+            int count = sh.GetPropertyCount();
+            var interesting = new List<string>();
+            for (int i = 0; i < count; i++)
+            {
+                string pName = sh.GetPropertyName(i);
+                var pType = sh.GetPropertyType(i);
+                string pLow = pName.ToLowerInvariant();
+                bool match = pLow.Contains("cube") || pLow.Contains("env") || pLow.Contains("reflect")
+                    || pLow.Contains("rough") || pLow.Contains("metal") || pLow.Contains("smooth")
+                    || pLow.Contains("planar");
+                if (!match) continue;
+                try
+                {
+                    if (pType == UnityEngine.Rendering.ShaderPropertyType.Texture)
+                    {
+                        var t = mat.GetTexture(pName);
+                        interesting.Add($"{pName}={(t != null ? $"{t.name}({t.width}x{t.height}/{t.GetType().Name})" : "null")}");
+                    }
+                    else if (pType == UnityEngine.Rendering.ShaderPropertyType.Float || pType == UnityEngine.Rendering.ShaderPropertyType.Range)
+                    {
+                        interesting.Add($"{pName}={mat.GetFloat(pName):F3}");
+                    }
+                    else
+                    {
+                        interesting.Add($"{pName}({pType})");
+                    }
+                }
+                catch { interesting.Add($"{pName}(err)"); }
+            }
+            Debug.Log($"[BBHost-AdvGfx] Mat[{shaderLabel}] '{mat.name}' props({count}, matched={interesting.Count}): [{string.Join(", ", interesting)}]");
+        }
+
+        private void LogScenePlanarReflections()
+        {
+            Type sprType = GetScenePlanarReflectionType();
+            if (sprType == null)
+            {
+                Debug.Log("[BBHost-AdvGfx] ScenePlanarReflections(count=0): type not found");
+                return;
+            }
+
+            UnityEngine.Object[] instances;
+            try { instances = Resources.FindObjectsOfTypeAll(sprType); }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[BBHost-AdvGfx] ScenePlanarReflections lookup error: {ex.Message}");
+                return;
+            }
+
+            var validEntries = new List<string>();
+            var fFlags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            foreach (var obj in instances)
+            {
+                var mb = obj as MonoBehaviour;
+                if (mb == null || mb.gameObject == null || !mb.gameObject.scene.IsValid()) continue;
+                var fieldParts = new List<string>();
+                foreach (var fi in sprType.GetFields(fFlags))
+                {
+                    var ft = fi.FieldType;
+                    bool keep = ft.IsPrimitive
+                        || ft == typeof(LayerMask)
+                        || typeof(Texture).IsAssignableFrom(ft);
+                    if (!keep) continue;
+                    try
+                    {
+                        object val = fi.GetValue(mb);
+                        string vStr;
+                        if (val == null) vStr = "null";
+                        else if (val is RenderTexture rt) vStr = $"{rt.name}({rt.width}x{rt.height}, fmt={rt.format}, aa={rt.antiAliasing})";
+                        else if (val is Texture tx) vStr = $"{tx.name}({tx.width}x{tx.height}/{tx.GetType().Name})";
+                        else if (val is LayerMask lm) vStr = $"0x{lm.value:X}";
+                        else vStr = val.ToString();
+                        fieldParts.Add($"{fi.Name}={vStr}");
+                    }
+                    catch { fieldParts.Add($"{fi.Name}=<err>"); }
+                }
+                validEntries.Add($"{mb.name}(enabled={mb.enabled}, active={mb.gameObject.activeInHierarchy}, fields=[{string.Join(", ", fieldParts)}])");
+            }
+            Debug.Log($"[BBHost-AdvGfx] ScenePlanarReflections(count={validEntries.Count}): [{string.Join("; ", validEntries)}]");
+        }
+
         private void Update()
         {
             if (_debugEnabled)
@@ -4349,6 +5836,20 @@ return ''
                 }
             }
             EnforceDisplayModeIfReverted();
+            if (_gfxWaterReflLevel > 0)
+            {
+                UpdateVisibleWaterPlanarReflections();
+            }
+            if (_debugEnabled && _advGfxWaterReflVerifyTimer > 0f)
+            {
+                _advGfxWaterReflVerifyTimer -= Time.unscaledDeltaTime;
+                if (_advGfxWaterReflVerifyTimer <= 0f)
+                {
+                    _advGfxWaterReflVerifyTimer = -1f;
+                    VerifyWaterPlanarReflections();
+                }
+            }
+            PollAdvancedGraphicsDiagnostics();
             if (_luaEnv == null || _doStr == null) return;
             if (!_prefsLoaded)
             {

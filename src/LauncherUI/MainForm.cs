@@ -59,6 +59,7 @@ public sealed class MainForm : Form
     private readonly NavTabButton _tabHome = new();
     private readonly NavTabButton _tabSetup = new();
     private readonly NavTabButton _tabSettings = new();
+    private readonly NavTabButton _tabNews = new();
     private readonly WindowGlyphButton _btnMin = new();
     private readonly WindowGlyphButton _btnClose = new();
 
@@ -67,6 +68,15 @@ public sealed class MainForm : Form
     private readonly Panel _homeView = new();
     private readonly Panel _setupView = new();
     private readonly Panel _settingsView = new();
+    private readonly Panel _newsView = new();
+
+    // News view controls
+    private readonly Label _newsStatus = new();
+    private readonly FlatActionButton _btnNewsRefresh = new();
+    private readonly FlatActionButton _btnNewsGitHub = new();
+    private readonly RichTextBox _newsBox = new();
+    private bool _newsLoadedOnce = false;
+    private bool _newsLoading = false;
 
     // Home view controls
     private readonly Label _homeGameCurrent = new();
@@ -79,6 +89,9 @@ public sealed class MainForm : Form
     private readonly HairlineProgressBar _homeProgress = new();
     private readonly FlatActionButton _primaryBtn = new();
     private readonly FlatActionButton _secondaryPlayBtn = new();
+    private readonly CheckBox _chkHomeDebug = new();
+    private readonly CheckBox _chkHomeDx11 = new();
+    private bool _syncingLaunchChecks = false;
     private readonly LinkLabel _checkNowLink = new();
     private readonly LinkLabel _releasesLink = new();
 
@@ -132,6 +145,7 @@ public sealed class MainForm : Form
         BuildHomeView();
         BuildSetupView();
         BuildSettingsView();
+        BuildNewsView();
 
         _viewHost.Size = new Size(1080, 598);
         _viewHost.Dock = DockStyle.Fill;
@@ -139,6 +153,7 @@ public sealed class MainForm : Form
         _viewHost.Controls.Add(_homeView);
         _viewHost.Controls.Add(_setupView);
         _viewHost.Controls.Add(_settingsView);
+        _viewHost.Controls.Add(_newsView);
 
         Controls.Add(_viewHost);
         Controls.Add(_topBar);
@@ -269,6 +284,10 @@ public sealed class MainForm : Form
         _tabSettings.Location = new Point(434, 0);
         _tabSettings.Click += (_, _) => SwitchTab(2);
 
+        _tabNews.Text = "NEWS";
+        _tabNews.Location = new Point(526, 0);
+        _tabNews.Click += (_, _) => SwitchTab(3);
+
         _btnClose.Text = "\u00D7";
         _btnClose.IsDanger = true;
         _btnClose.Dock = DockStyle.Right;
@@ -284,6 +303,7 @@ public sealed class MainForm : Form
         _topBar.Controls.Add(_tabHome);
         _topBar.Controls.Add(_tabSetup);
         _topBar.Controls.Add(_tabSettings);
+        _topBar.Controls.Add(_tabNews);
         _topBar.Controls.Add(_btnMin);
         _topBar.Controls.Add(_btnClose);
 
@@ -298,15 +318,21 @@ public sealed class MainForm : Form
         _homeView.Visible = index == 0;
         _setupView.Visible = index == 1;
         _settingsView.Visible = index == 2;
+        _newsView.Visible = index == 3;
 
         _tabHome.Active = index == 0;
         _tabSetup.Active = index == 1;
         _tabSettings.Active = index == 2;
+        _tabNews.Active = index == 3;
 
         if (index == 0)
         {
             RefreshVersionLabels();
             UpdateActionState();
+        }
+        else if (index == 3 && !_newsLoadedOnce && !_newsLoading)
+        {
+            _ = LoadNewsAsync();
         }
     }
 
@@ -467,7 +493,7 @@ public sealed class MainForm : Form
         var rail = new Panel
         {
             Dock = DockStyle.Bottom,
-            Size = new Size(1080, 100),
+            Size = new Size(1080, 118),
             BackColor = Theme.BgSurface
         };
         rail.Paint += (_, e) =>
@@ -476,43 +502,98 @@ public sealed class MainForm : Form
             e.Graphics.DrawLine(pen, 0, 0, rail.Width, 0);
         };
 
+        // Right column: checkboxes + primary button stacked flush on the same left edge
+        var rightCol = new Panel
+        {
+            Dock = DockStyle.Right,
+            Width = 290,
+            BackColor = Theme.BgSurface
+        };
+
+        _chkHomeDebug.Text = "Launch with Debug";
+        _chkHomeDebug.Font = Theme.UI(8.5f);
+        _chkHomeDebug.ForeColor = Theme.TextPrimary;
+        _chkHomeDebug.BackColor = Theme.BgSurface;
+        _chkHomeDebug.AutoSize = false;
+        _chkHomeDebug.CheckAlign = ContentAlignment.MiddleLeft;
+        _chkHomeDebug.TextAlign = ContentAlignment.MiddleLeft;
+        _chkHomeDebug.Size = new Size(240, 20);
+        _chkHomeDebug.Location = new Point(0, 12);
+        _chkHomeDebug.Cursor = Cursors.Hand;
+        _chkHomeDebug.CheckedChanged += (_, _) =>
+        {
+            if (_syncingLaunchChecks) return;
+            _syncingLaunchChecks = true;
+            _config.LaunchDebug = _chkHomeDebug.Checked;
+            _chkDebugLaunch.Checked = _chkHomeDebug.Checked;
+            _syncingLaunchChecks = false;
+            SaveConfig();
+        };
+
+        _chkHomeDx11.Text = "Launch with DirectX 11 (Experimental)";
+        _chkHomeDx11.Font = Theme.UI(8.5f);
+        _chkHomeDx11.ForeColor = Theme.TextPrimary;
+        _chkHomeDx11.BackColor = Theme.BgSurface;
+        _chkHomeDx11.AutoSize = false;
+        _chkHomeDx11.CheckAlign = ContentAlignment.MiddleLeft;
+        _chkHomeDx11.TextAlign = ContentAlignment.MiddleLeft;
+        _chkHomeDx11.Size = new Size(240, 20);
+        _chkHomeDx11.Location = new Point(0, 34);
+        _chkHomeDx11.Cursor = Cursors.Hand;
+        _chkHomeDx11.CheckedChanged += (_, _) =>
+        {
+            if (_syncingLaunchChecks) return;
+            _config.LaunchDirectX11 = _chkHomeDx11.Checked;
+            SaveConfig();
+        };
+
+        _primaryBtn.Text = "PLAY";
+        _primaryBtn.IsPrimary = true;
+        _primaryBtn.Size = new Size(236, 44);
+        _primaryBtn.Location = new Point(0, 58);
+        _primaryBtn.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+        _primaryBtn.Click += async (_, _) => await HandlePrimaryActionAsync();
+
+        rightCol.Controls.Add(_chkHomeDebug);
+        rightCol.Controls.Add(_chkHomeDx11);
+        rightCol.Controls.Add(_primaryBtn);
+
+        // Left column: status, meta, and progress bar (fills remaining width cleanly)
+        var leftCol = new Panel
+        {
+            Dock = DockStyle.Fill,
+            BackColor = Theme.BgSurface
+        };
+
         _homeStatus.Text = "Initializing...";
         _homeStatus.Font = Theme.UI(9.5f, FontStyle.Bold);
         _homeStatus.ForeColor = Theme.TextPrimary;
-        _homeStatus.Location = new Point(56, 26);
+        _homeStatus.Location = new Point(56, 36);
         _homeStatus.AutoSize = true;
 
         _homeMeta.Text = $"Repo: {UpdateService.RepoSlug}";
         _homeMeta.Font = Theme.UI(8.5f);
         _homeMeta.ForeColor = Theme.TextSecondary;
-        _homeMeta.Location = new Point(56, 48);
-        _homeMeta.Size = new Size(610, 18);
+        _homeMeta.Location = new Point(56, 60);
+        _homeMeta.Size = new Size(leftCol.Width - 88, 18);
         _homeMeta.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
 
-        _homeProgress.Location = new Point(56, 72);
-        _homeProgress.Size = new Size(610, 3);
+        _homeProgress.Location = new Point(56, 86);
+        _homeProgress.Size = new Size(leftCol.Width - 88, 3);
         _homeProgress.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
 
-        _secondaryPlayBtn.Text = "DEBUG (F3)";
-        _secondaryPlayBtn.IsPrimary = false;
-        _secondaryPlayBtn.Font = Theme.UI(8.75f, FontStyle.Bold);
-        _secondaryPlayBtn.Size = new Size(116, 46);
-        _secondaryPlayBtn.Location = new Point(rail.Width - 386, 27);
-        _secondaryPlayBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-        _secondaryPlayBtn.Click += (_, _) => LaunchGame(debug: true);
+        leftCol.Controls.Add(_homeStatus);
+        leftCol.Controls.Add(_homeMeta);
+        leftCol.Controls.Add(_homeProgress);
+        leftCol.Resize += (_, _) =>
+        {
+            int w = Math.Max(120, leftCol.ClientSize.Width - 96);
+            _homeMeta.Width = w;
+            _homeProgress.Width = w;
+        };
 
-        _primaryBtn.Text = "PLAY";
-        _primaryBtn.IsPrimary = true;
-        _primaryBtn.Size = new Size(206, 46);
-        _primaryBtn.Location = new Point(rail.Width - 256, 27);
-        _primaryBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-        _primaryBtn.Click += async (_, _) => await HandlePrimaryActionAsync();
-
-        rail.Controls.Add(_homeStatus);
-        rail.Controls.Add(_homeMeta);
-        rail.Controls.Add(_homeProgress);
-        rail.Controls.Add(_secondaryPlayBtn);
-        rail.Controls.Add(_primaryBtn);
+        rail.Controls.Add(leftCol);
+        rail.Controls.Add(rightCol);
 
         _homeView.Controls.Add(stage);
         _homeView.Controls.Add(rail);
@@ -798,7 +879,15 @@ public sealed class MainForm : Form
         _chkCloseOnLaunch.CheckedChanged += (_, _) => { _config.CloseOnLaunch = _chkCloseOnLaunch.Checked; SaveConfig(); };
 
         StyleCheckbox(_chkDebugLaunch, "Default PLAY button to Debug mode (enables F3 overlay)", 22, 108);
-        _chkDebugLaunch.CheckedChanged += (_, _) => { _config.LaunchDebug = _chkDebugLaunch.Checked; SaveConfig(); };
+        _chkDebugLaunch.CheckedChanged += (_, _) =>
+        {
+            if (_syncingLaunchChecks) return;
+            _syncingLaunchChecks = true;
+            _config.LaunchDebug = _chkDebugLaunch.Checked;
+            _chkHomeDebug.Checked = _chkDebugLaunch.Checked;
+            _syncingLaunchChecks = false;
+            SaveConfig();
+        };
 
         cardPrefs.Controls.Add(lblPrefs);
         cardPrefs.Controls.Add(_chkAutoUpdate);
@@ -1137,7 +1226,7 @@ public sealed class MainForm : Form
                 SwitchTab(1);
                 break;
             case PrimaryActionMode.Play:
-                LaunchGame(debug: _config.LaunchDebug);
+                LaunchGame(_config.LaunchDebug, _config.LaunchDirectX11);
                 break;
         }
     }
@@ -1757,7 +1846,7 @@ public sealed class MainForm : Form
         }
     }
 
-    private void LaunchGame(bool debug)
+    private void LaunchGame(bool debug, bool useDirectX11 = false)
     {
         SaveConfig();
         string outDir = GetGameDir();
@@ -1770,9 +1859,9 @@ public sealed class MainForm : Form
 
         UpdateService.EnsureGameScriptingAssemblies(outDir);
         string logPath = Path.Combine(outDir, "player.log");
-        string args = debug
-            ? $"-force-gles -bb-debug -logFile \"{logPath}\""
-            : $"-force-gles -logFile \"{logPath}\"";
+        string renderer = useDirectX11 ? "-force-d3d11" : "-force-gles";
+        string debugFlag = debug ? " -bb-debug" : "";
+        string args = $"{renderer}{debugFlag} -logFile \"{logPath}\"";
 
         Process.Start(new ProcessStartInfo(exe, args)
         {
@@ -1827,6 +1916,131 @@ public sealed class MainForm : Form
         catch { }
     }
 
+    private void BuildNewsView()
+    {
+        _newsView.Size = new Size(1080, 598);
+        _newsView.Dock = DockStyle.Fill;
+        _newsView.BackColor = Theme.BgBase;
+        _newsView.Padding = new Padding(36, 24, 36, 24);
+
+        var title = new Label
+        {
+            Text = "NEWS / RELEASE NOTES",
+            Font = Theme.UI(15f, FontStyle.Bold),
+            ForeColor = Theme.TextPrimary,
+            Location = new Point(36, 22),
+            AutoSize = true
+        };
+
+        _newsStatus.Text = "Open this tab to load latest releases from GitHub.";
+        _newsStatus.Font = Theme.UI(8.75f);
+        _newsStatus.ForeColor = Theme.TextSecondary;
+        _newsStatus.Location = new Point(36, 52);
+        _newsStatus.AutoSize = true;
+
+        _btnNewsGitHub.Text = "VIEW ON GITHUB";
+        _btnNewsGitHub.IsPrimary = false;
+        _btnNewsGitHub.Font = Theme.UI(8.25f, FontStyle.Bold);
+        _btnNewsGitHub.Size = new Size(138, 32);
+        _btnNewsGitHub.Location = new Point(_newsView.ClientSize.Width - 174, 24);
+        _btnNewsGitHub.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        _btnNewsGitHub.Click += (_, _) => OpenUrl(NewsService.ReleasesPageUrl);
+
+        _btnNewsRefresh.Text = "REFRESH";
+        _btnNewsRefresh.IsPrimary = false;
+        _btnNewsRefresh.Font = Theme.UI(8.25f, FontStyle.Bold);
+        _btnNewsRefresh.Size = new Size(100, 32);
+        _btnNewsRefresh.Location = new Point(_newsView.ClientSize.Width - 284, 24);
+        _btnNewsRefresh.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        _btnNewsRefresh.Click += async (_, _) => await LoadNewsAsync();
+
+        _newsBox.ReadOnly = true;
+        _newsBox.BorderStyle = BorderStyle.FixedSingle;
+        _newsBox.BackColor = Theme.BgSurface;
+        _newsBox.ForeColor = Theme.TextPrimary;
+        _newsBox.Font = Theme.UI(9.5f);
+        _newsBox.DetectUrls = true;
+        _newsBox.Location = new Point(36, 84);
+        _newsBox.Size = new Size(_newsView.ClientSize.Width - 72, _newsView.ClientSize.Height - 108);
+        _newsBox.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+        _newsBox.LinkClicked += (_, e) => { if (!string.IsNullOrEmpty(e.LinkText)) OpenUrl(e.LinkText); };
+
+        _newsView.Controls.Add(title);
+        _newsView.Controls.Add(_newsStatus);
+        _newsView.Controls.Add(_btnNewsRefresh);
+        _newsView.Controls.Add(_btnNewsGitHub);
+        _newsView.Controls.Add(_newsBox);
+    }
+
+    private async Task LoadNewsAsync()
+    {
+        if (_newsLoading) return;
+        _newsLoading = true;
+        _btnNewsRefresh.Enabled = false;
+        _newsStatus.ForeColor = Theme.TextSecondary;
+        _newsStatus.Text = "Loading release notes from GitHub...";
+
+        var (items, error) = await NewsService.FetchReleasesAsync();
+        _newsLoading = false;
+        _newsLoadedOnce = true;
+        _btnNewsRefresh.Enabled = true;
+
+        if (!string.IsNullOrEmpty(error))
+        {
+            _newsStatus.ForeColor = Theme.Accent;
+            _newsStatus.Text = error;
+            if (_newsBox.TextLength == 0)
+                _newsBox.Text = $"Unable to load release notes.\r\n\r\n{error}\r\n\r\nVisit {NewsService.ReleasesPageUrl}";
+            return;
+        }
+
+        _newsBox.SuspendLayout();
+        _newsBox.Clear();
+
+        if (items.Count == 0)
+        {
+            _newsStatus.Text = "No published releases found.";
+            _newsBox.Text = $"No releases found yet.\r\n{NewsService.ReleasesPageUrl}";
+            _newsBox.ResumeLayout();
+            return;
+        }
+
+        _newsStatus.ForeColor = Theme.TextSecondary;
+        _newsStatus.Text = $"Loaded {items.Count} recent release(s) from {UpdateService.RepoSlug}.";
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            var r = items[i];
+            string badge = r.Prerelease ? "  [PRE-RELEASE]" : "";
+            string dateStr = r.PublishedAt.HasValue ? r.PublishedAt.Value.ToLocalTime().ToString("yyyy-MM-dd") : "Unknown date";
+
+            _newsBox.SelectionStart = _newsBox.TextLength;
+            _newsBox.SelectionLength = 0;
+            _newsBox.SelectionFont = Theme.UI(11.5f, FontStyle.Bold);
+            _newsBox.SelectionColor = Theme.Accent;
+            _newsBox.AppendText($"{r.Name}{badge}\r\n");
+
+            _newsBox.SelectionFont = Theme.UI(8.5f, FontStyle.Regular);
+            _newsBox.SelectionColor = Theme.TextSecondary;
+            _newsBox.AppendText($"Tag: {r.TagName}   |   Published: {dateStr}   |   {r.HtmlUrl}\r\n\r\n");
+
+            _newsBox.SelectionFont = Theme.UI(9.5f, FontStyle.Regular);
+            _newsBox.SelectionColor = Theme.TextPrimary;
+            _newsBox.AppendText($"{r.BodyText}\r\n");
+
+            if (i < items.Count - 1)
+            {
+                _newsBox.SelectionFont = Theme.UI(8.5f, FontStyle.Regular);
+                _newsBox.SelectionColor = Theme.Border;
+                _newsBox.AppendText("\r\n────────────────────────────────────────────────────────────────────────────────────────\r\n\r\n");
+            }
+        }
+
+        _newsBox.SelectionStart = 0;
+        _newsBox.ScrollToCaret();
+        _newsBox.ResumeLayout();
+    }
+
     private void ApplyConfigToControls()
     {
         _apkBox.Text = _config.ApkPath;
@@ -1835,7 +2049,11 @@ public sealed class MainForm : Form
         _outBox.Text = _config.OutPath;
         _chkAutoUpdate.Checked = _config.AutoUpdateGame;
         _chkCloseOnLaunch.Checked = _config.CloseOnLaunch;
+        _syncingLaunchChecks = true;
         _chkDebugLaunch.Checked = _config.LaunchDebug;
+        _chkHomeDebug.Checked = _config.LaunchDebug;
+        _chkHomeDx11.Checked = _config.LaunchDirectX11;
+        _syncingLaunchChecks = false;
     }
 
     private void SaveConfig()
@@ -1848,7 +2066,8 @@ public sealed class MainForm : Form
             _config.OutPath = _outBox.Text.Trim();
             _config.AutoUpdateGame = _chkAutoUpdate.Checked;
             _config.CloseOnLaunch = _chkCloseOnLaunch.Checked;
-            _config.LaunchDebug = _chkDebugLaunch.Checked;
+            _config.LaunchDebug = _chkHomeDebug.Checked;
+            _config.LaunchDirectX11 = _chkHomeDx11.Checked;
             File.WriteAllText(_configPath, JsonSerializer.Serialize(_config, new JsonSerializerOptions { WriteIndented = true }));
         }
         catch { }

@@ -16,6 +16,7 @@ internal sealed class LauncherConfig
     public bool AutoUpdateGame { get; set; } = true;
     public bool CloseOnLaunch { get; set; } = false;
     public bool LaunchDebug { get; set; } = false;
+    public bool LaunchDirectX11 { get; set; } = false;
     public string InstalledGameVersion { get; set; } = "";
 }
 
