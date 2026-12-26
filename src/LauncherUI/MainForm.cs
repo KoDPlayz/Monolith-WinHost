@@ -1101,6 +1101,21 @@ public sealed class MainForm : Form
             return;
         }
 
+        // The game matches the Monolith release, but its files can still be behind the Cerulean Eternity file release, which the Monolith manifest knows nothing about.
+        // Without this look the check only ever said "up to date" and a player whose files were behind was refused at login (error 90008) with no update offered.
+        await CheckCeUpdateAsync();
+        UpdateActionState();
+        if (_ceUpdate?.Available == true)
+        {
+            SetHomeStatus(
+                $"Game file update available ({_ceUpdate.Latest})",
+                $"{_ceUpdate.Megabytes:0.0} MB. {_ceUpdate.Notes}".Trim(),
+                0);
+            if (allowAutoTrigger && _config.AutoUpdateGame)
+                await RunCeUpdateAsync();
+            return;
+        }
+
         SetHomeStatus("Up to date — ready to launch", $"Game: {(_localState.GameVersion.Length > 0 ? _localState.GameVersion : "Installed")}  \u00B7  Launcher: v{_launcherVersion}", 1.0);
     }
 
