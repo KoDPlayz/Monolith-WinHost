@@ -18,7 +18,7 @@ HOTUPDATE_BUNDLES = (
 
 
 def ensure_python_deps():
-    deps = [("UnityPy", "UnityPy"), ("lz4", "lz4"), ("Crypto", "pycryptodome")]
+    deps = [("UnityPy", "UnityPy"), ("lz4", "lz4"), ("Crypto", "pycryptodome"), ("etcpak", "etcpak")]
     missing = []
     for mod, pkg in deps:
         try:

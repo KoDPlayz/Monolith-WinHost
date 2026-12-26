@@ -34,17 +34,17 @@ Set-Content -Path $PthFile -Value $pthLines -Encoding ASCII
 $SitePkg = Join-Path $PyEmbed "Lib\site-packages"
 New-Item -ItemType Directory -Force -Path $SitePkg | Out-Null
 
-# Install UnityPy, lz4, pycryptodome cp312 win_amd64 wheels cleanly
-Write-Host "  Installing UnityPy, lz4, pycryptodome wheels..."
+# Install UnityPy, lz4, pycryptodome, etcpak cp312 win_amd64 wheels cleanly
+Write-Host "  Installing UnityPy, lz4, pycryptodome, etcpak wheels..."
 if (Get-Command py -ErrorAction SilentlyContinue) {
-    & py -3 -m pip install --no-input --target $SitePkg --python-version 3.12 --platform win_amd64 --implementation cp --abi cp312 --only-binary=:all: --upgrade UnityPy lz4 pycryptodome
+    & py -3 -m pip install --no-input --target $SitePkg --python-version 3.12 --platform win_amd64 --implementation cp --abi cp312 --only-binary=:all: --upgrade UnityPy lz4 pycryptodome etcpak
 } else {
-    & python -m pip install --no-input --target $SitePkg --python-version 3.12 --platform win_amd64 --implementation cp --abi cp312 --only-binary=:all: --upgrade UnityPy lz4 pycryptodome
+    & python -m pip install --no-input --target $SitePkg --python-version 3.12 --platform win_amd64 --implementation cp --abi cp312 --only-binary=:all: --upgrade UnityPy lz4 pycryptodome etcpak
 }
 if ($LASTEXITCODE -ne 0) { throw "pip install into python_embed failed" }
 
 # Verify offline import using python_embed\python.exe
-& (Join-Path $PyEmbed "python.exe") -c "import UnityPy, lz4, Crypto; print('EMBED_PY_OK:', UnityPy.__file__)"
+& (Join-Path $PyEmbed "python.exe") -c "import UnityPy, lz4, Crypto, etcpak; print('EMBED_PY_OK:', UnityPy.__file__)"
 if ($LASTEXITCODE -ne 0) { throw "Embedded Python offline import check failed" }
 
 # 2. Publish self-contained .NET 9 binaries into staging\
@@ -58,10 +58,11 @@ if ($LASTEXITCODE -ne 0) { throw "WinPatcher publish failed" }
 dotnet publish (Join-Path $RepoRoot "src\CriWarePatcher\CriWarePatcher.csproj") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -p:DebugSymbols=false -o (Join-Path $Staging "tools\CriWarePatcher")
 if ($LASTEXITCODE -ne 0) { throw "CriWarePatcher publish failed" }
 
-# 3. Copy runtime\, scripts\, README.md
-Write-Host "[4/6] Copying runtime\, scripts\, README.md into staging\..."
+# 3. Copy runtime\, scripts\, tools\d3d11_shaders\, README.md
+Write-Host "[4/6] Copying runtime\, scripts\, tools\d3d11_shaders\, README.md into staging\..."
 robocopy (Join-Path $RepoRoot "runtime") (Join-Path $Staging "runtime") /E /NFL /NDL /NJH /NJS /NP | Out-Null
 robocopy (Join-Path $RepoRoot "scripts") (Join-Path $Staging "scripts") /E /XF build_standalone_installer.ps1 /NFL /NDL /NJH /NJS /NP | Out-Null
+robocopy (Join-Path $RepoRoot "tools\d3d11_shaders") (Join-Path $Staging "tools\d3d11_shaders") /E /NFL /NDL /NJH /NJS /NP | Out-Null
 Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $Staging "README.md") -Force
 
 # 4. Run audit_public.py on staging\

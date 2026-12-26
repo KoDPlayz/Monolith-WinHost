@@ -1226,6 +1226,54 @@ public sealed class MainForm : Form
                 SwitchTab(1);
                 break;
             case PrimaryActionMode.Play:
+                if (_config.LaunchDirectX11 && !D3D11Converter.IsReady(GetGameDir()))
+                {
+                    var answer = MessageBox.Show(
+                        this,
+                        "DirectX 11 (Experimental) needs a one-time conversion of your installed game files (~3\u20135 minutes). OpenGLES3 will continue to work too.\n\nConvert now?",
+                        "DirectX 11 Conversion",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Information);
+                    if (answer != DialogResult.Yes)
+                        return;
+
+                    _isBusy = true;
+                    _updateCts?.Dispose();
+                    _updateCts = new CancellationTokenSource();
+                    UpdateActionState();
+                    try
+                    {
+                        var toolsRes = await D3D11Converter.EnsureToolsAsync(
+                            _rootDir,
+                            (msg, pct) => SetHomeStatus("Preparing DirectX 11...", msg, pct / 100.0),
+                            _updateCts.Token);
+                        if (!toolsRes.Ok)
+                        {
+                            SetHomeStatus("DirectX 11 setup failed", toolsRes.Error, 0);
+                            MessageBox.Show(this, $"DirectX 11 setup failed:\n\n{toolsRes.Error}", "DirectX 11 Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            return;
+                        }
+
+                        var runRes = await D3D11Converter.RunAsync(
+                            _rootDir,
+                            GetGameDir(),
+                            (msg, pct) => SetHomeStatus("Converting for DirectX 11...", msg, pct / 100.0),
+                            _updateCts.Token);
+                        if (!runRes.Ok)
+                        {
+                            SetHomeStatus("DirectX 11 conversion failed", runRes.Error, 0);
+                            MessageBox.Show(this, $"DirectX 11 conversion failed:\n\n{runRes.Error}", "DirectX 11 Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            return;
+                        }
+
+                        SetHomeStatus("DirectX 11 ready \u2014 launching...", "Launching game with -force-d3d11", 1.0);
+                    }
+                    finally
+                    {
+                        _isBusy = false;
+                        UpdateActionState();
+                    }
+                }
                 LaunchGame(_config.LaunchDebug, _config.LaunchDirectX11);
                 break;
         }
