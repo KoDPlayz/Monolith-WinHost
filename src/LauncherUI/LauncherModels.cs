@@ -41,6 +41,23 @@ internal sealed class RemoteManifest
 
     [JsonPropertyName("launcher")]
     public RemoteLauncherAsset? Launcher { get; set; }
+
+    // The Cerulean Eternity file updater program, for an install made before the installer put it into the kit.
+    [JsonPropertyName("ce_updater")]
+    public RemoteCeUpdaterAsset? CeUpdater { get; set; }
+}
+
+// The zip of the file updater program (its Python files), with the checksum the launcher checks before it unpacks anything.
+internal sealed class RemoteCeUpdaterAsset
+{
+    [JsonPropertyName("url")]
+    public string Url { get; set; } = "";
+
+    [JsonPropertyName("sha256")]
+    public string Sha256 { get; set; } = "";
+
+    [JsonPropertyName("size")]
+    public long Size { get; set; }
 }
 
 internal sealed class RemoteGameAsset

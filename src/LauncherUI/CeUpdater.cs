@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace BlackBeaconLauncher;
@@ -28,6 +30,54 @@ internal static class CeUpdater
     private const string KeyNotes = "NOTES ";
     private const string KeyProgress = "PROGRESS ";
     private const string KeyError = "ERROR ";
+
+    // The files of the updater program, which is all the zip of the manifest's ce_updater entry may contain.
+    // updrun.py is written last, because its presence is what IsInstalled looks for and a half unpacked folder must not count as installed.
+    private static readonly string[] ProgramFiles = { "chunkdelta.py", "updsign.py", "updstep.py", "updrelease.py", "updapply.py", "updrun.py" };
+
+    // The updater program is only added to an install that the Cerulean Eternity installer made, never to a plain Monolith install.
+    // The installer leaves both the APK path and the CDN path of the launcher's settings empty on purpose (it deletes the files it patched), whereas the launcher's own
+    // Setup page stores both, so empty paths next to an installed game are what tells the two apart.
+    public static bool LooksLikeCeInstall(LauncherConfig config) =>
+        config.ApkPath.Length == 0 && config.CdnPath.Length == 0 && config.InstalledGameVersion.Length > 0;
+
+    // Puts the updater program into an install made before the installer carried it: downloads the zip the manifest names, checks its SHA-256, and unpacks exactly the known files.
+    // Returns true when the program is there afterwards. It never throws and changes nothing for an install that is not the installer's, that has no embedded Python, or when offline,
+    // because a missing updater only means no file updates are offered, which is how such an install behaved before.
+    public static async Task<bool> EnsureInstalledAsync(string rootDir, RemoteCeUpdaterAsset? asset, LauncherConfig config)
+    {
+        if (IsInstalled(rootDir)) return true;
+        if (asset == null || asset.Url.Length == 0 || asset.Sha256.Length == 0) return false;
+        if (!LooksLikeCeInstall(config)) return false;
+        if (!File.Exists(Path.Combine(rootDir, "python_embed", "python.exe"))) return false;
+
+        string zipPath = Path.Combine(Path.GetTempPath(), "CE_Updater.zip");
+        try
+        {
+            await UpdateService.DownloadAndVerifyAsync(asset.Url, asset.Sha256, zipPath, null, CancellationToken.None);
+            string folder = Path.GetDirectoryName(Path.Combine(rootDir, ProgramPath))!;
+            Directory.CreateDirectory(folder);
+            using (var zip = ZipFile.OpenRead(zipPath))
+            {
+                foreach (string name in ProgramFiles)
+                {
+                    // Looked up by its file name only, so a zip entry can never name a path outside the folder.
+                    ZipArchiveEntry? entry = zip.GetEntry(name);
+                    if (entry == null) return false;
+                    entry.ExtractToFile(Path.Combine(folder, name), true);
+                }
+            }
+            return IsInstalled(rootDir);
+        }
+        catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException || ex is System.Net.Http.HttpRequestException || ex is TaskCanceledException)
+        {
+            return false;
+        }
+        finally
+        {
+            try { File.Delete(zipPath); } catch (IOException) { }
+        }
+    }
 
     // True when this kit carries the updater, so the launcher knows whether a check can be made at all.
     public static bool IsInstalled(string rootDir) => File.Exists(Path.Combine(rootDir, ProgramPath));

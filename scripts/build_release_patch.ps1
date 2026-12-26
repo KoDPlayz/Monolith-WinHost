@@ -9,7 +9,11 @@ param(
 
     # The PC kit built by build_standalone_installer.ps1 (dist\BlackBeacon_PC_Kit.zip). When given, the manifest gets a "kit" entry so another
     # installer can download the kit and verify it. The launcher ignores the entry, so older launchers are not affected.
-    [string]$KitZip = ""
+    [string]$KitZip = "",
+
+    # The zip of the Cerulean Eternity file updater program (Cerulean Eternity's installer\devtools\make_updater_zip.py makes it). When given, the manifest gets a "ce_updater" entry,
+    # so a launcher whose install was made before the kit carried the program can download it and offer file updates. Older launchers ignore the entry.
+    [string]$CeUpdaterZip = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -89,6 +93,15 @@ if ($KitZip) {
     }
 }
 
+if ($CeUpdaterZip) {
+    if (-not (Test-Path $CeUpdaterZip)) { throw "CeUpdaterZip not found: $CeUpdaterZip" }
+    $Manifest["ce_updater"] = [ordered]@{
+        url    = "$BaseUrl/CE_Updater.zip"
+        sha256 = (Get-FileHash -Path $CeUpdaterZip -Algorithm SHA256).Hash.ToLowerInvariant()
+        size   = (Get-Item $CeUpdaterZip).Length
+    }
+}
+
 $ManifestPath = Join-Path $Dist "manifest.json"
 $Manifest | ConvertTo-Json -Depth 4 | Set-Content -Path $ManifestPath -Encoding UTF8
 
@@ -98,3 +111,4 @@ Write-Host "  1. $PatchZip ($([math]::Round($PatchSize / 1MB, 2)) MB)"
 Write-Host "  2. $LauncherExe ($([math]::Round($LauncherSize / 1MB, 2)) MB)"
 Write-Host "  3. $ManifestPath"
 if ($KitZip) { Write-Host "  4. $KitZip (PC kit, upload as BlackBeacon_PC_Kit.zip)" }
+if ($CeUpdaterZip) { Write-Host "  5. $CeUpdaterZip (file updater program, upload as CE_Updater.zip)" }

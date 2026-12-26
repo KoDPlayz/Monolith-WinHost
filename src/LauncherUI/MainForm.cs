@@ -1188,7 +1188,13 @@ public sealed class MainForm : Form
     private async Task CheckCeUpdateAsync()
     {
         _ceUpdate = null;
-        if (!CeUpdater.IsInstalled(_rootDir)) return;
+        if (!CeUpdater.IsInstalled(_rootDir))
+        {
+            // An install made by the Cerulean Eternity installer before it carried the updater gets the program from the release, so it does not need a new install to be offered file updates.
+            if (_latestManifest?.CeUpdater == null || !CeUpdater.LooksLikeCeInstall(_config)) return;
+            SetHomeStatus("Installing the game file updater...", "Downloading the update program from the release", 0);
+            if (!await CeUpdater.EnsureInstalledAsync(_rootDir, _latestManifest?.CeUpdater, _config)) return;
+        }
 
         SetHomeStatus("Checking for game file updates...", "Reading the signed update list", 0);
         _ceUpdate = await CeUpdater.CheckAsync(_rootDir, GetGameDir());
