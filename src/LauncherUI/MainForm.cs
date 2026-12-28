@@ -1327,8 +1327,8 @@ public sealed class MainForm : Form
         _ceUpdate = null;
         if (!CeUpdater.IsInstalled(_rootDir))
         {
-            // An install made by the Cerulean Eternity installer before it carried the updater gets the program from the release, so it does not need a new install to be offered file updates.
-            if (_latestManifest?.CeUpdater == null || !CeUpdater.LooksLikeCeInstall(_config)) return;
+            // Monolith is CE-only: install the file updater whenever a game is installed and the release manifest provides ce_updater.
+            if (_latestManifest?.CeUpdater == null || (!IsGameInstalled() && string.IsNullOrWhiteSpace(_config.InstalledGameVersion))) return;
             SetHomeStatus("Installing the game file updater...", "Downloading the update program from the release", 0);
             if (!await CeUpdater.EnsureInstalledAsync(_rootDir, _latestManifest?.CeUpdater, _config)) return;
         }

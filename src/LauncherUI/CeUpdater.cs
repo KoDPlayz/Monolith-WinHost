@@ -35,20 +35,17 @@ internal static class CeUpdater
     // updrun.py is written last, because its presence is what IsInstalled looks for and a half unpacked folder must not count as installed.
     private static readonly string[] ProgramFiles = { "chunkdelta.py", "updsign.py", "updstep.py", "updrelease.py", "updapply.py", "updrun.py" };
 
-    // The updater program is only added to an install that the Cerulean Eternity installer made, never to a plain Monolith install.
-    // The installer leaves both the APK path and the CDN path of the launcher's settings empty on purpose (it deletes the files it patched), whereas the launcher's own
-    // Setup page stores both, so empty paths next to an installed game are what tells the two apart.
+    // Monolith is CE-only: treat any install with an installed game version as eligible for the CE file updater.
     public static bool LooksLikeCeInstall(LauncherConfig config) =>
-        config.ApkPath.Length == 0 && config.CdnPath.Length == 0 && config.InstalledGameVersion.Length > 0;
+        config.InstalledGameVersion.Length > 0;
 
     // Puts the updater program into an install made before the installer carried it: downloads the zip the manifest names, checks its SHA-256, and unpacks exactly the known files.
-    // Returns true when the program is there afterwards. It never throws and changes nothing for an install that is not the installer's, that has no embedded Python, or when offline,
+    // Returns true when the program is there afterwards. It never throws and changes nothing when no embedded Python is present or when offline,
     // because a missing updater only means no file updates are offered, which is how such an install behaved before.
     public static async Task<bool> EnsureInstalledAsync(string rootDir, RemoteCeUpdaterAsset? asset, LauncherConfig config)
     {
         if (IsInstalled(rootDir)) return true;
         if (asset == null || asset.Url.Length == 0 || asset.Sha256.Length == 0) return false;
-        if (!LooksLikeCeInstall(config)) return false;
         if (!File.Exists(Path.Combine(rootDir, "python_embed", "python.exe"))) return false;
 
         string zipPath = Path.Combine(Path.GetTempPath(), "CE_Updater.zip");

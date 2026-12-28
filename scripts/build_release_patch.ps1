@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)]
     [string]$GameVersion,
 
@@ -93,6 +93,12 @@ if ($KitZip) {
     }
 }
 
+$DefaultCeUpdaterZip = Join-Path $Dist "CE_Updater.zip"
+if (-not $CeUpdaterZip -and (Test-Path $DefaultCeUpdaterZip)) {
+    $CeUpdaterZip = $DefaultCeUpdaterZip
+    Write-Host "Auto-detected CE updater zip: $CeUpdaterZip"
+}
+
 if ($CeUpdaterZip) {
     if (-not (Test-Path $CeUpdaterZip)) { throw "CeUpdaterZip not found: $CeUpdaterZip" }
     $Manifest["ce_updater"] = [ordered]@{
@@ -100,6 +106,8 @@ if ($CeUpdaterZip) {
         sha256 = (Get-FileHash -Path $CeUpdaterZip -Algorithm SHA256).Hash.ToLowerInvariant()
         size   = (Get-Item $CeUpdaterZip).Length
     }
+} else {
+    Write-Warning "CE_Updater.zip not found — manifest.json will omit ce_updater!"
 }
 
 $ManifestPath = Join-Path $Dist "manifest.json"
